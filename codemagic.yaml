@@ -1,0 +1,74 @@
+workflows:
+  dts-android-apk:
+    name: DTS Android Debug APK (Auto Build & Publish GitHub Releases)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      java: 17
+      # Thiết lập 1 lần trong Codemagic -> Environment variables (nhóm: dts_github):
+      #   GITHUB_TOKEN = Personal Access Token có quyền Contents: Read & Write (hoặc repo)
+      #   GITHUB_REPO  = owner/repo (ví dụ: nguyenvana/DTS-Android)
+      groups:
+        - dts_github
+    scripts:
+      - name: Chuẩn bị Gradle Wrapper (nếu thiếu)
+        script: |
+          set -euo pipefail
+          if [ ! -f "./gradlew" ]; then
+            if command -v gradle >/dev/null 2>&1; then
+              gradle wrapper --gradle-version 8.7
+            else
+              echo "Không tìm thấy gradle CLI trên máy build"
+              exit 1
+            fi
+          fi
+          chmod +x ./gradlew
+
+      - name: Build Debug APK (tự tăng version 2.0.<build>)
+        script: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/debug/*.apk
+
+      - name: Tự động đăng Debug APK lên GitHub Releases
+        script: |
+          set -euo pipefail
+          if [ -z "${GITHUB_TOKEN:-}" ] || [ -z "${GITHUB_REPO:-}" ]; then
+            echo "Thiếu GITHUB_TOKEN hoặc GITHUB_REPO trong nhóm biến dts_github — bỏ qua bước đăng GitHub Release."
+            exit 0
+          fi
+
+          BUILD_NUM="${PROJECT_BUILD_NUMBER:-1}"
+          TAG="v2.0.${BUILD_NUM}"
+          APK_PATH=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          APK_NAME="DTS-Android-debug-${TAG}.apk"
+          if [ -z "$APK_PATH" ]; then
+            echo "Không tìm thấy file Debug APK để đăng lên GitHub!"
+            exit 1
+          fi
+
+          NOTES="Bản Debug tự động ${TAG} build từ Codemagic."
+          echo "Tạo GitHub Release ${TAG} trên ${GITHUB_REPO}..."
+
+          RELEASE_JSON=$(curl -sS -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPO}/releases" \
+            -d "{\"tag_name\":\"${TAG}\",\"name\":\"DTS Android Debug ${TAG}\",\"body\":\"${NOTES}\",\"draft\":false,\"prerelease\":false}")
+
+          UPLOAD_URL=$(echo "$RELEASE_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('upload_url','').split('{')[0])")
+          if [ -z "$UPLOAD_URL" ]; then
+            echo "Không tạo được Release trên GitHub. Phản hồi: $RELEASE_JSON"
+            exit 1
+          fi
+
+          echo "Đang upload ${APK_NAME}..."
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary @"$APK_PATH" \
+            "${UPLOAD_URL}?name=${APK_NAME}" > /dev/null
+
+          echo "Hoàn tất! Đã đăng ${APK_NAME} lên https://github.com/${GITHUB_REPO}/releases/tag/${TAG}"
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk

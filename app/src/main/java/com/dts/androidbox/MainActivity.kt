@@ -1191,7 +1191,7 @@ private fun CommandTab(
                                     connectedHost == null -> "Hãy kết nối ADB trước."
                                     isLoadingApps -> "Đang tải danh sách ứng dụng từ Box…"
                                     sourceList.isEmpty() -> "Bấm Làm mới để liệt kê ứng dụng ${if (appCategory == 0) "cài đặt" else "hệ thống"} trên Box."
-                                    else -> "Không tìm thấy ứng dụng khớp từ khoá "$appSearch"."
+                                    else -> "Không tìm thấy ứng dụng khớp từ khoá \"$appSearch\"."
                                 },
                                 fontSize = 12.sp,
                                 color = palette.textSecondary
@@ -1287,7 +1287,7 @@ private fun CommandTab(
         AlertDialog(
             onDismissRequest = { pendingClearPkg = null },
             title = { Text("Xoá dữ liệu ứng dụng?") },
-            text = { Text("Bạn có chắc muốn xoá toàn bộ dữ liệu & cache của "$pkg"?") },
+            text = { Text("Bạn có chắc muốn xoá toàn bộ dữ liệu & cache của \"$pkg\"?") },
             confirmButton = {
                 Button(onClick = {
                     val target = pkg
@@ -1306,7 +1306,7 @@ private fun CommandTab(
         AlertDialog(
             onDismissRequest = { pendingUninstallPkg = null },
             title = { Text("Gỡ cài đặt ứng dụng?") },
-            text = { Text("Bạn có chắc muốn gỡ "$pkg" khỏi TV Box?") },
+            text = { Text("Bạn có chắc muốn gỡ \"$pkg\" khỏi TV Box?") },
             confirmButton = {
                 Button(
                     onClick = {

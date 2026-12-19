@@ -24,6 +24,16 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.viewinterop.AndroidView
+import android.graphics.Color as AndroidColor
+import android.graphics.drawable.GradientDrawable
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import kotlinx.coroutines.Job
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.BoundingBox
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView as OsmMapView
+import org.osmdroid.views.overlay.Marker as OsmMarker
 import kotlinx.coroutines.delay
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -225,6 +235,32 @@ private fun DtsAppRoot(
     var globalTaskLabel by remember { mutableStateOf<String?>(null) }
     var globalTaskProgress by remember { mutableFloatStateOf(0f) }
     var globalTaskDone by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<GitHubReleaseInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateDownloadProgress by remember { mutableFloatStateOf(0f) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    val currentVersionName = remember { GitHubUpdateChecker.getCurrentVersionName(context) }
+
+    fun checkGitHubUpdate(silent: Boolean = true) {
+        scope.launch {
+            isCheckingUpdate = true
+            val res = GitHubUpdateChecker.fetchLatestRelease(GitHubUpdateChecker.DEFAULT_REPO)
+            isCheckingUpdate = false
+            res.onSuccess { rel ->
+                if (GitHubUpdateChecker.isNewerVersion(rel.tagName, currentVersionName)) {
+                    availableUpdate = rel
+                } else if (!silent) {
+                    showToast("Bạn đang dùng bản mới nhất (v$currentVersionName)")
+                }
+            }.onFailure {
+                if (!silent) showToast("Không kiểm tra được bản cập nhật lúc này")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        checkGitHubUpdate(silent = true)
+    }
     var isBusy by remember { mutableStateOf(false) }
 
     val logs = remember { mutableStateListOf<ADBLogEntry>() }
@@ -597,6 +633,9 @@ private fun DtsAppRoot(
                     )
 
                     DtsTab.ABOUT -> AboutTab(
+                        currentVersionName = currentVersionName,
+                        isCheckingUpdate = isCheckingUpdate,
+                        onCheckUpdateNow = { checkGitHubUpdate(silent = false) },
                         displayName = displayName,
                         onSaveDisplayName = {
                             firebaseSync.setDisplayName(it)
@@ -673,6 +712,74 @@ private fun DtsAppRoot(
         }
 
         // Toast nổi kiểu iOS
+        availableUpdate?.let { rel ->
+            AlertDialog(
+                onDismissRequest = { if (!isDownloadingUpdate) availableUpdate = null },
+                icon = { Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = palette.accent) },
+                title = { Text("Có bản cập nhật mới: ${rel.tagName}", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Phiên bản hiện tại: $currentVersionName  →  Mới: ${rel.tagName}",
+                            fontSize = 12.sp,
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(rel.changelog, fontSize = 12.5.sp, color = palette.textPrimary)
+                        if (isDownloadingUpdate) {
+                            Spacer(Modifier.height(4.dp))
+                            TaskProgressCard(
+                                label = "Đang tải APK cập nhật…",
+                                progress = updateDownloadProgress,
+                                isDone = updateDownloadProgress >= 1f,
+                                accentColor = palette.accent
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !isDownloadingUpdate,
+                        onClick = {
+                            val apkUrl = rel.apkDownloadUrl
+                            if (apkUrl.isNullOrBlank()) {
+                                if (rel.htmlUrl.isNotBlank()) {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                                }
+                                availableUpdate = null
+                            } else {
+                                scope.launch {
+                                    isDownloadingUpdate = true
+                                    updateDownloadProgress = 0.02f
+                                    val dl = GitHubUpdateChecker.downloadApk(context, apkUrl) { pct ->
+                                        updateDownloadProgress = pct
+                                    }
+                                    isDownloadingUpdate = false
+                                    dl.onSuccess { file ->
+                                        val started = GitHubUpdateChecker.installApk(context, file)
+                                        if (!started) {
+                                            showToast("Hãy bật cho phép cài đặt từ nguồn này rồi bấm lại Cập nhật")
+                                        } else {
+                                            availableUpdate = null
+                                        }
+                                    }.onFailure { err ->
+                                        showToast(err.message ?: "Lỗi tải APK")
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (rel.apkDownloadUrl.isNullOrBlank()) "Mở GitHub" else "Cập nhật ngay")
+                    }
+                },
+                dismissButton = {
+                    if (!isDownloadingUpdate) {
+                        TextButton(onClick = { availableUpdate = null }) { Text("Để sau") }
+                    }
+                }
+            )
+        }
+
         AnimatedVisibility(
             visible = statusToast != null,
             enter = fadeIn(),
@@ -767,81 +874,46 @@ private fun escapeJsString(raw: String): String =
         .replace("<", "&lt;")
         .replace(">", "&gt;")
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun EmbeddedInteractiveMap(
     markers: List<DtsMapMarker>,
     defaultLat: Double = 21.0285,
     defaultLon: Double = 105.8542,
-    defaultZoom: Int = 12,
+    defaultZoom: Int = 13,
     onOpenDirections: (Double, Double) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalDtsPalette.current
+    val context = LocalContext.current
+    var selectedMarker by remember { mutableStateOf<DtsMapMarker?>(markers.firstOrNull()) }
     val markerKey = remember(markers, defaultLat, defaultLon, defaultZoom) {
         markers.joinToString("|") { "${it.id}:${it.lat}:${it.lon}:${it.title}:${it.badge}:${it.colorHex}" } + "@$defaultLat,$defaultLon,$defaultZoom"
     }
 
-    val htmlContent = remember(markerKey) {
-        val centerLat = markers.firstOrNull()?.lat ?: defaultLat
-        val centerLon = markers.firstOrNull()?.lon ?: defaultLon
-        val jsMarkers = markers.joinToString(",\n") { m ->
-            val t = escapeJsString(m.title)
-            val s = escapeJsString(m.subtitle)
-            val b = escapeJsString(m.badge)
-            val c = escapeJsString(m.colorHex)
-            """{lat:${m.lat},lon:${m.lon},title:"$t",subtitle:"$s",badge:"$b",color:"$c"}"""
+    LaunchedEffect(Unit) {
+        Configuration.getInstance().apply {
+            userAgentValue = context.packageName.ifBlank { "com.dts.androidbox" }
+            osmdroidTileCache = File(context.cacheDir, "osmdroid_tiles").apply { mkdirs() }
         }
-        """
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
-          <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-          <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-          <style>
-            html, body, #map { height: 100%; width: 100%; margin: 0; padding: 0; background: #e8f0f8; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
-            .dts-pin { width: 18px; height: 18px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 2px 6px rgba(0,0,0,0.35); }
-            .popup-title { font-weight: 700; font-size: 13px; color: #111827; margin-bottom: 2px; }
-            .popup-badge { display:inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; color:#fff; margin-bottom: 4px; }
-            .popup-sub { font-size: 11px; color: #4b5563; margin-bottom: 6px; line-height: 1.3; }
-            .popup-btn { display:inline-block; background:#1877F2; color:#fff !important; text-decoration:none; padding: 5px 10px; border-radius: 8px; font-size: 11px; font-weight: 600; }
-          </style>
-        </head>
-        <body>
-          <div id="map"></div>
-          <script>
-            var map = L.map('map', { zoomControl: true }).setView([$centerLat, $centerLon], $defaultZoom);
-            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-              maxZoom: 19,
-              attribution: '© OSM'
-            }).addTo(map);
-            var data = [$jsMarkers];
-            var bounds = [];
-            data.forEach(function(item) {
-              var icon = L.divIcon({
-                className: '',
-                html: '<div class="dts-pin" style="background:' + item.color + ';"></div>',
-                iconSize: [24, 24],
-                iconAnchor: [12, 12]
-              });
-              var marker = L.marker([item.lat, item.lon], { icon: icon }).addTo(map);
-              var html = '<div class="popup-badge" style="background:' + item.color + ';">' + item.badge + '</div>'
-                + '<div class="popup-title">' + item.title + '</div>'
-                + '<div class="popup-sub">' + item.subtitle + '</div>'
-                + '<a class="popup-btn" href="dtsmap://directions?lat=' + item.lat + '&lon=' + item.lon + '">Chỉ đường Google Maps</a>';
-              marker.bindPopup(html);
-              bounds.push([item.lat, item.lon]);
-            });
-            if (bounds.length === 1) {
-              map.setView(bounds[0], 17);
-            } else if (bounds.length > 1) {
-              map.fitBounds(bounds, { padding: [36, 36], maxZoom: 17 });
-            }
-          </script>
-        </body>
-        </html>
-        """.trimIndent()
+    }
+
+    LaunchedEffect(markerKey) {
+        if (markers.isNotEmpty() && (selectedMarker == null || markers.none { it.id == selectedMarker?.id })) {
+            selectedMarker = markers.first()
+        }
+    }
+
+    fun makePinDrawable(colorHex: String): GradientDrawable {
+        val density = context.resources.displayMetrics.density
+        val sizePx = (22 * density).toInt()
+        val strokePx = (3 * density).toInt()
+        val parsed = runCatching { AndroidColor.parseColor(colorHex) }.getOrDefault(AndroidColor.parseColor("#1877F2"))
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setSize(sizePx, sizePx)
+            setColor(parsed)
+            setStroke(strokePx, AndroidColor.WHITE)
+        }
     }
 
     Box(
@@ -853,35 +925,101 @@ private fun EmbeddedInteractiveMap(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.loadWithOverviewMode = true
-                    settings.useWideViewPort = true
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val uri = request?.url ?: return false
-                            if (uri.scheme == "dtsmap") {
-                                val dLat = uri.getQueryParameter("lat")?.toDoubleOrNull()
-                                val dLon = uri.getQueryParameter("lon")?.toDoubleOrNull()
-                                if (dLat != null && dLon != null) {
-                                    onOpenDirections(dLat, dLon)
-                                }
-                                return true
-                            }
-                            return false
-                        }
+                OsmMapView(ctx).apply {
+                    setTileSource(TileSourceFactory.MAPNIK)
+                    setMultiTouchControls(true)
+                    isTilesScaledToDpi = true
+                    controller.setZoom(defaultZoom.toDouble())
+                    controller.setCenter(GeoPoint(defaultLat, defaultLon))
+                    setOnTouchListener { v, _ ->
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        false
                     }
-                    loadDataWithBaseURL("https://dts.local/", htmlContent, "text/html", "utf-8", null)
                 }
             },
-            update = { webView ->
-                if (webView.tag != markerKey) {
-                    webView.tag = markerKey
-                    webView.loadDataWithBaseURL("https://dts.local/", htmlContent, "text/html", "utf-8", null)
+            update = { mapView ->
+                if (mapView.tag != markerKey) {
+                    mapView.tag = markerKey
+                    mapView.overlays.clear()
+
+                    markers.forEach { item ->
+                        val m = OsmMarker(mapView).apply {
+                            position = GeoPoint(item.lat, item.lon)
+                            title = item.title
+                            snippet = item.subtitle
+                            icon = makePinDrawable(item.colorHex)
+                            setAnchor(OsmMarker.ANCHOR_CENTER, OsmMarker.ANCHOR_CENTER)
+                            setOnMarkerClickListener { _, _ ->
+                                selectedMarker = item
+                                mapView.controller.animateTo(GeoPoint(item.lat, item.lon))
+                                true
+                            }
+                        }
+                        mapView.overlays.add(m)
+                    }
+
+                    mapView.post {
+                        when {
+                            markers.size == 1 -> {
+                                val first = markers.first()
+                                mapView.controller.setZoom(17.5)
+                                mapView.controller.setCenter(GeoPoint(first.lat, first.lon))
+                            }
+                            markers.size > 1 -> {
+                                val lats = markers.map { it.lat }
+                                val lons = markers.map { it.lon }
+                                val box = BoundingBox(
+                                    lats.maxOrNull()!! + 0.002,
+                                    lons.maxOrNull()!! + 0.002,
+                                    lats.minOrNull()!! - 0.002,
+                                    lons.minOrNull()!! - 0.002
+                                )
+                                runCatching { mapView.zoomToBoundingBox(box, true, 64) }
+                            }
+                            else -> {
+                                mapView.controller.setZoom(defaultZoom.toDouble())
+                                mapView.controller.setCenter(GeoPoint(defaultLat, defaultLon))
+                            }
+                        }
+                        mapView.invalidate()
+                    }
                 }
             }
         )
+
+        selectedMarker?.let { sel ->
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, palette.border),
+                shadowElevation = 3.dp
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(sel.title, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(sel.subtitle, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { onOpenDirections(sel.lat, sel.lon) },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.Directions, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Chỉ đường", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1786,6 +1924,13 @@ private fun UtilitiesTab(
     var disableDefaultsOnSwitch by remember { mutableStateOf(true) }
     var launcherStatusText by remember { mutableStateOf("") }
 
+    var airEmail by remember { mutableStateOf("") }
+    var airPassword by remember { mutableStateOf("") }
+    var airState by remember { mutableStateOf(AirDroidFlowState.IDLE) }
+    var airLogs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var airJob by remember { mutableStateOf<Job?>(null) }
+    val airAutomator = remember(onRunCommandResult) { AirDroidAutomator(onRunCommandResult) }
+
     var taskLabel by remember { mutableStateOf<String?>(null) }
     var taskProgress by remember { mutableFloatStateOf(0f) }
     var taskDone by remember { mutableStateOf(false) }
@@ -2110,6 +2255,209 @@ private fun UtilitiesTab(
                         },
                         modifier = Modifier.weight(1f)
                     ) { Text("Mở cài đặt Home", fontSize = 12.sp) }
+                }
+            }
+        }
+
+        // AirDroid Auto-Login & Remote (com.sand.airdroid, English UI)
+        item {
+            GlassCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("AirDroid Tự động (Remote)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                    StatusChip(
+                        label = when (airState) {
+                            AirDroidFlowState.IDLE -> "Sẵn sàng"
+                            AirDroidFlowState.RUNNING -> "Đang chạy…"
+                            AirDroidFlowState.WAITING_EMAIL_VERIFY -> "Chờ xác nhận Email"
+                            AirDroidFlowState.DONE -> "Hoàn tất"
+                            AirDroidFlowState.ERROR -> "Lỗi"
+                        },
+                        color = when (airState) {
+                            AirDroidFlowState.WAITING_EMAIL_VERIFY -> palette.warning
+                            AirDroidFlowState.DONE -> palette.success
+                            AirDroidFlowState.ERROR -> palette.danger
+                            AirDroidFlowState.RUNNING -> palette.accent
+                            AirDroidFlowState.IDLE -> palette.textSecondary
+                        }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Mở com.sand.airdroid → tự điền Email/Pass → tạm dừng chờ xác nhận Email → cấp quyền → chờ 10s bật Remote → tự bấm Allow KingRoot.",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = airEmail,
+                    onValueChange = { airEmail = it },
+                    label = { Text("Email AirDroid (chỉ lưu tạm trên máy)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = airPassword,
+                    onValueChange = { airPassword = it },
+                    label = { Text("Mật khẩu AirDroid") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+
+                if (airState == AirDroidFlowState.WAITING_EMAIL_VERIFY) {
+                    Button(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box trước")
+                            } else {
+                                airJob?.cancel()
+                                airJob = scope.launch {
+                                    airState = AirDroidFlowState.RUNNING
+                                    taskDone = false
+                                    val res = airAutomator.resumeAfterVerifyAndEnableRemote(
+                                        email = airEmail,
+                                        password = airPassword,
+                                        onProgress = { lbl, pct ->
+                                            taskLabel = lbl
+                                            taskProgress = pct
+                                        },
+                                        onLog = { line ->
+                                            airLogs = airLogs + line
+                                        }
+                                    )
+                                    airState = res
+                                    if (res == AirDroidFlowState.DONE) {
+                                        finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.MarkEmailRead, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Tôi đã xác nhận Email — Tiếp tục", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box ADB trước")
+                                return@Button
+                            }
+                            if (airEmail.isBlank() || airPassword.isBlank()) {
+                                onToast("Vui lòng nhập Email & Mật khẩu AirDroid")
+                                return@Button
+                            }
+                            airJob?.cancel()
+                            airLogs = emptyList()
+                            airJob = scope.launch {
+                                airState = AirDroidFlowState.RUNNING
+                                taskDone = false
+                                val res = airAutomator.startLogin(
+                                    email = airEmail,
+                                    password = airPassword,
+                                    onProgress = { lbl, pct ->
+                                        taskLabel = lbl
+                                        taskProgress = pct
+                                    },
+                                    onLog = { line ->
+                                        airLogs = airLogs + line
+                                    }
+                                )
+                                airState = res
+                                if (res == AirDroidFlowState.DONE) {
+                                    finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                }
+                            }
+                        },
+                        enabled = airState != AirDroidFlowState.RUNNING,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Chạy tự động", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            airJob?.cancel()
+                            airJob = null
+                            airState = AirDroidFlowState.IDLE
+                            taskLabel = null
+                            airLogs = airLogs + "[STOP] Đã dừng luồng tự động."
+                        },
+                        enabled = airState == AirDroidFlowState.RUNNING || airState == AirDroidFlowState.WAITING_EMAIL_VERIFY
+                    ) {
+                        Text("Dừng", fontSize = 12.sp)
+                    }
+                }
+
+                if (airLogs.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Log chi tiết (${airLogs.size} dòng)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("AirDroid Log", airLogs.joinToString("\n")))
+                                    onToast("Đã copy ${airLogs.size} dòng log AirDroid")
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) { Text("Copy log", fontSize = 11.sp) }
+                            TextButton(
+                                onClick = { airLogs = emptyList() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) { Text("Xoá", fontSize = 11.sp, color = palette.danger) }
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp, max = 260.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.terminalBg
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .padding(10.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            airLogs.forEach { ln ->
+                                val lineColor = when {
+                                    ln.contains("LỖI") -> palette.terminalRed
+                                    ln.contains("CẢNH BÁO") || ln.contains("TẠM DỪNG") || ln.contains("PHÁT HIỆN") -> palette.warning
+                                    ln.contains("HOÀN TẤT") || ln.contains("OK:") -> palette.terminalGreen
+                                    else -> palette.terminalText
+                                }
+                                Text(
+                                    text = ln,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.5.sp,
+                                    color = lineColor
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3863,6 +4211,9 @@ private fun BackupSummaryTile(
 
 @Composable
 private fun AboutTab(
+    currentVersionName: String,
+    isCheckingUpdate: Boolean,
+    onCheckUpdateNow: () -> Unit,
     displayName: String,
     onSaveDisplayName: (String) -> Unit
 ) {
@@ -3873,6 +4224,52 @@ private fun AboutTab(
         modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Chỉ giữ icon + phiên bản + 1 nút cập nhật thủ công, ẩn toàn bộ cấu hình repo
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.accentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = "Cập nhật",
+                            tint = palette.accent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Column {
+                        Text("DTS Android", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                        Text("v$currentVersionName", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                }
+                Button(
+                    onClick = onCheckUpdateNow,
+                    enabled = !isCheckingUpdate,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    if (isCheckingUpdate) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                    } else {
+                        Text("Cập nhật", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
         GlassCard {
             Text("Tên hiển thị", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
             Text("Tên này sẽ được gắn vào Nhật ký thay đổi khi làm việc nhóm.", fontSize = 12.sp, color = palette.textSecondary)
@@ -3891,25 +4288,8 @@ private fun AboutTab(
             ) { Text("Lưu tên hiển thị") }
         }
 
-        GlassCard {
-            Text("Tính năng ứng dụng DTS", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
-            Spacer(Modifier.height(6.dp))
-            listOf(
-                "1. Kết nối ADB TCP/IP thuần Kotlin (xác thực RSA tự động).",
-                "2. Tự nhận diện Hotspot / Wi-Fi / 4G-5G và quét nhanh cổng 5555.",
-                "3. Terminal gửi lệnh, macro, chẩn đoán Box, nguồn & đồng bộ giờ VN.",
-                "4. Tiện ích tvOS Launcher, đổi Launcher mặc định, CleanYourTV.",
-                "5. Lắp đặt với GPS 2 tầng (Geocoder + OpenStreetMap Nominatim).",
-                "6. Danh sách 5 mục riêng (4 dịch vụ + Đã thu hồi) & Nhật ký thay đổi.",
-                "7. Đồng bộ nhóm qua mã 6 số, tự cập nhật gần real-time (2 giây/lần).",
-                "8. Xuất báo cáo Excel .xlsx đa sheet và sao lưu/khôi phục JSON v4."
-            ).forEach { line ->
-                Text(line, fontSize = 13.sp, color = palette.textPrimary, modifier = Modifier.padding(vertical = 2.dp))
-            }
-        }
-
         Text(
-            text = "DTS v1.0.0 • © 2026 DTS@2026",
+            text = "DTS v$currentVersionName • © 2026 DTS@2026",
             fontSize = 12.sp,
             color = palette.textSecondary,
             modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp)

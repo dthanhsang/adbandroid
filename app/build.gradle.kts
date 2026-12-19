@@ -12,7 +12,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = (System.getenv("PROJECT_BUILD_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "1.2.0"
+        versionName = "2.0.${System.getenv("PROJECT_BUILD_NUMBER")?.toIntOrNull() ?: 1}"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -77,6 +77,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.google.code.gson:gson:2.11.0")
+
+    // Native interactive OpenStreetMap (no WebView / CDN / API key required)
+    implementation("org.osmdroid:osmdroid-android:6.1.18")
 
     // Live CameraX + ML Kit (QR/Barcode & OCR MAC auto-scanner)
     implementation("androidx.camera:camera-core:1.3.4")

@@ -10,7 +10,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 /**
- * Bảng màu Liquid Glass đồng bộ 100% với FBTheme bên bản DTS iOS.
+ * Bảng màu DTS:
+ * - Light Mode: Crisp Daylight (nền sáng sạch, thẻ trắng đặc, viền rõ nét ngoài nắng)
+ * - Dark Mode: giữ nguyên Liquid Glass đồng bộ với FBTheme bên bản DTS iOS
  */
 @Immutable
 data class DtsPalette(
@@ -41,23 +43,23 @@ data class DtsPalette(
 
 private val LightPalette = DtsPalette(
     isDark = false,
-    bgTop = Color(0xFFE9F2FC),          // iOS FBTheme.canvas light
-    bgBottom = Color(0xFFD8E8FC),       // iOS FBTheme.canvasAccent light
-    card = Color(0xD1FFFFFF),           // white 0.82
-    cardElevated = Color(0xF2FFFFFF),
-    inputBg = Color(0xD9EAF1FB),
-    border = Color(0xE0FFFFFF),         // white 0.88
-    accent = Color(0xFF1877F2),         // iOS FBTheme.blue
-    accentDark = Color(0xFF0D5FD1),     // gradient end for active dock pill
-    accentSoft = Color(0xFFE7F3FF),     // iOS FBTheme.blueSoft light
-    textPrimary = Color(0xFF1C1E21),    // iOS FBTheme.textPrimary light
-    textSecondary = Color(0xFF65676B),  // iOS FBTheme.textSecondary light
-    success = Color(0xFF31A24C),        // iOS FBTheme.green
-    successSoft = Color(0xFFE6F5E9),    // iOS FBTheme.greenSoft light
-    warning = Color(0xFFFF9500),        // iOS FBTheme.amber
-    danger = Color(0xFFFA383E),         // iOS FBTheme.red
-    dangerSoft = Color(0xFFFFEAEB),     // iOS FBTheme.redSoft light
-    dockBg = Color(0xE6F7FAFF),
+    bgTop = Color(0xFFF4F6FA),          // Crisp clean cool-gray daylight canvas
+    bgBottom = Color(0xFFEDF1F7),
+    card = Color(0xFFFFFFFF),           // Solid crisp white cards
+    cardElevated = Color(0xFFFFFFFF),
+    inputBg = Color(0xFFF0F3F8),        // Soft neutral input background
+    border = Color(0xFFD8E0EB),         // Sharp visible border in sunlight
+    accent = Color(0xFF1877F2),         // Crisp blue accent
+    accentDark = Color(0xFF0D5FD1),
+    accentSoft = Color(0xFFE8F1FE),
+    textPrimary = Color(0xFF111827),    // High-contrast ink text
+    textSecondary = Color(0xFF5B6472),  // Balanced slate secondary text
+    success = Color(0xFF198038),
+    successSoft = Color(0xFFE6F4EA),
+    warning = Color(0xFFD97706),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0xFFFEECEC),
+    dockBg = Color(0xFAFFFFFF),
     terminalBg = Color(0xFF18191A),
     terminalGreen = Color(0xFF54E58B),
     terminalBlue = Color(0xFF6EB7FF),

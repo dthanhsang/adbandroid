@@ -4,6 +4,7 @@ import android.content.Context
 import com.dts.androidbox.model.BoxInstallation
 import com.dts.androidbox.model.InstallationHistoryEntry
 import com.dts.androidbox.model.OwnedTeamInfo
+import com.dts.androidbox.model.TeamMember
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
@@ -31,7 +32,10 @@ data class TeamRemotePayload(
     val teamName: String,
     val updatedAt: String,
     val installations: List<BoxInstallation>,
-    val history: List<InstallationHistoryEntry>
+    val history: List<InstallationHistoryEntry>,
+    val members: List<TeamMember> = emptyList(),
+    val kickedUids: List<String> = emptyList(),
+    val ownerUid: String = ""
 )
 
 /**
@@ -78,6 +82,11 @@ class FirebaseTeamSync(private val context: Context) {
     private val _ownedTeams = MutableStateFlow(loadOwnedTeams())
     val ownedTeams: StateFlow<List<OwnedTeamInfo>> = _ownedTeams.asStateFlow()
 
+    private val _members = MutableStateFlow<List<TeamMember>>(emptyList())
+    val members: StateFlow<List<TeamMember>> = _members.asStateFlow()
+
+    private var kickedUids: List<String> = emptyList()
+
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
@@ -87,6 +96,12 @@ class FirebaseTeamSync(private val context: Context) {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _pendingQueueCount = MutableStateFlow(prefs.getInt("pending_count", 0))
+    val pendingQueueCount: StateFlow<Int> = _pendingQueueCount.asStateFlow()
+
+    private val _unseenRemoteCount = MutableStateFlow(0)
+    val unseenRemoteCount: StateFlow<Int> = _unseenRemoteCount.asStateFlow()
+
     private var uid: String = prefs.getString(KEY_UID, "") ?: ""
     private var idToken: String = prefs.getString(KEY_ID_TOKEN, "") ?: ""
     private var hasPendingSync: Boolean = prefs.getBoolean(KEY_PENDING, false)
@@ -94,6 +109,7 @@ class FirebaseTeamSync(private val context: Context) {
     private var pollJob: Job? = null
 
     val hasActiveTeam: Boolean get() = _teamCode.value.isNotBlank()
+    val currentUid: String get() = uid
 
     fun setDisplayName(name: String) {
         val clean = name.trim().ifEmpty { "Kỹ thuật viên" }
@@ -150,6 +166,9 @@ class FirebaseTeamSync(private val context: Context) {
             val cleanName = teamName.trim().ifEmpty { "Nhóm $code" }
             val info = OwnedTeamInfo(code, cleanName, pin)
 
+            val ownerMember = TeamMember(uid = uid, displayName = _displayName.value, isOwner = true)
+            _members.value = listOf(ownerMember)
+            kickedUids = emptyList()
             val payloadOk = pushSnapshotInternal(code, cleanName, pin, installations, history, true)
             if (!payloadOk) throw IllegalStateException("Không ghi được nhóm lên Cloud")
 
@@ -176,12 +195,22 @@ class FirebaseTeamSync(private val context: Context) {
             }
             _isSyncing.value = true
             _lastError.value = null
+            ensureAnonymousAuth()
             val payload = pullTeamInternal(code)
                 ?: throw IllegalStateException("Không tìm thấy nhóm $code trên Firebase.")
-            activateTeam(code, payload.teamName, false, "")
-            lastRemoteSignature = "${payload.updatedAt}|${payload.installations.size}|${payload.history.size}"
+            if (payload.kickedUids.contains(uid)) {
+                throw IllegalStateException("Bạn đã bị trưởng nhóm mời ra khỏi nhóm $code.")
+            }
+            val amOwner = payload.ownerUid.isNotBlank() && payload.ownerUid == uid
+            val updatedMembers = payload.members.filterNot { it.uid == uid } +
+                TeamMember(uid = uid, displayName = _displayName.value, isOwner = amOwner)
+            _members.value = updatedMembers.sortedByDescending { it.isOwner }
+            kickedUids = payload.kickedUids
+            activateTeam(code, payload.teamName, amOwner, "")
+            pushSnapshotInternal(code, payload.teamName, "", payload.installations, payload.history, amOwner)
+            lastRemoteSignature = "${payload.updatedAt}|${payload.installations.size}|${payload.history.size}|${_members.value.size}|${kickedUids.size}"
             _lastSyncText.value = "Đã vào nhóm $code"
-            payload
+            payload.copy(members = _members.value)
         }.onFailure {
             _lastError.value = it.message ?: "Lỗi vào nhóm"
         }.also {
@@ -200,6 +229,8 @@ class FirebaseTeamSync(private val context: Context) {
         _teamName.value = ""
         _isOwner.value = false
         _adminPin.value = ""
+        _members.value = emptyList()
+        kickedUids = emptyList()
         lastRemoteSignature = ""
         prefs.edit()
             .remove(KEY_TEAM_CODE)
@@ -233,7 +264,8 @@ class FirebaseTeamSync(private val context: Context) {
             _isSyncing.value = true
             val ok = pushSnapshotInternal(code, _teamName.value, _adminPin.value, installations, history, _isOwner.value)
             hasPendingSync = !ok
-            prefs.edit().putBoolean(KEY_PENDING, hasPendingSync).apply()
+            _pendingQueueCount.value = if (ok) 0 else (_pendingQueueCount.value + 1)
+            prefs.edit().putBoolean(KEY_PENDING, hasPendingSync).putInt("pending_count", _pendingQueueCount.value).apply()
             if (ok) {
                 val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
                 _lastSyncText.value = "Đã đồng bộ lúc $time"
@@ -242,7 +274,8 @@ class FirebaseTeamSync(private val context: Context) {
             ok
         }.getOrElse {
             hasPendingSync = true
-            prefs.edit().putBoolean(KEY_PENDING, true).apply()
+            _pendingQueueCount.value = _pendingQueueCount.value + 1
+            prefs.edit().putBoolean(KEY_PENDING, true).putInt("pending_count", _pendingQueueCount.value).apply()
             _lastError.value = it.message
             false
         }.also {
@@ -255,9 +288,18 @@ class FirebaseTeamSync(private val context: Context) {
         if (code.isBlank()) return@withContext null
         runCatching {
             val payload = pullTeamInternal(code) ?: return@withContext null
-            val sig = "${payload.updatedAt}|${payload.installations.size}|${payload.history.size}"
+            if (uid.isNotBlank() && payload.kickedUids.contains(uid)) {
+                leaveTeam()
+                _lastError.value = "Bạn đã bị trưởng nhóm mời ra khỏi nhóm."
+                return@withContext null
+            }
+            val sig = "${payload.updatedAt}|${payload.installations.size}|${payload.history.size}|${payload.members.hashCode()}|${payload.kickedUids.hashCode()}"
             if (sig == lastRemoteSignature) return@withContext null
             lastRemoteSignature = sig
+            if (payload.members.isNotEmpty()) {
+                _members.value = payload.members.sortedByDescending { it.isOwner }
+            }
+            kickedUids = payload.kickedUids
             val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             _lastSyncText.value = "Cập nhật từ nhóm $time"
             _lastError.value = null
@@ -295,6 +337,14 @@ class FirebaseTeamSync(private val context: Context) {
     ): Boolean {
         val token = ensureAnonymousAuth()
         val updatedAt = nowIso()
+        val nowMs = System.currentTimeMillis()
+        if (uid.isNotBlank()) {
+            val others = _members.value.filterNot { it.uid == uid }
+            val selfEntry = _members.value.firstOrNull { it.uid == uid }
+                ?.copy(displayName = _displayName.value, lastActiveAt = nowMs)
+                ?: TeamMember(uid = uid, displayName = _displayName.value, isOwner = includeAdminFields, lastActiveAt = nowMs)
+            _members.value = (others + selfEntry).sortedByDescending { it.isOwner }
+        }
         val fields = JsonObject().apply {
             add("teamCode", strField(code))
             add("teamName", strField(name.ifBlank { "Nhóm $code" }))
@@ -308,6 +358,8 @@ class FirebaseTeamSync(private val context: Context) {
             add("historyCount", strField(history.size.toString()))
             add("installationsJson", strField(gson.toJson(installations)))
             add("historyJson", strField(gson.toJson(history)))
+            add("membersJson", strField(gson.toJson(_members.value)))
+            add("kickedUidsJson", strField(gson.toJson(kickedUids)))
         }
         val body = JsonObject().apply { add("fields", fields) }
         val url = teamDocUrl(code)
@@ -326,11 +378,19 @@ class FirebaseTeamSync(private val context: Context) {
         val instRaw = getStrField(fields, "installationsJson") ?: "[]"
         val histRaw = getStrField(fields, "historyJson") ?: "[]"
 
+        val membersRaw = getStrField(fields, "membersJson") ?: "[]"
+        val kickedRaw = getStrField(fields, "kickedUidsJson") ?: "[]"
+        val ownerUid = getStrField(fields, "ownerUid") ?: ""
+
         val instType = object : TypeToken<List<BoxInstallation>>() {}.type
         val histType = object : TypeToken<List<InstallationHistoryEntry>>() {}.type
+        val memType = object : TypeToken<List<TeamMember>>() {}.type
+        val strListType = object : TypeToken<List<String>>() {}.type
         val installations = runCatching { gson.fromJson<List<BoxInstallation>>(instRaw, instType) }.getOrNull().orEmpty()
         val history = runCatching { gson.fromJson<List<InstallationHistoryEntry>>(histRaw, histType) }.getOrNull().orEmpty()
-        return TeamRemotePayload(tName, updatedAt, installations, history)
+        val members = runCatching { gson.fromJson<List<TeamMember>>(membersRaw, memType) }.getOrNull().orEmpty()
+        val kicked = runCatching { gson.fromJson<List<String>>(kickedRaw, strListType) }.getOrNull().orEmpty()
+        return TeamRemotePayload(tName, updatedAt, installations, history, members, kicked, ownerUid)
     }
 
     private fun strField(value: String): JsonObject = JsonObject().apply {
@@ -365,5 +425,106 @@ class FirebaseTeamSync(private val context: Context) {
             throw IllegalStateException("Firebase HTTP $code")
         }
         return text
+    }
+
+    suspend fun kickMember(
+        member: TeamMember,
+        installations: List<BoxInstallation>,
+        history: List<InstallationHistoryEntry>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val code = _teamCode.value
+            if (code.isBlank()) throw IllegalStateException("Chưa tham gia nhóm.")
+            if (!_isOwner.value) throw IllegalStateException("Chỉ Trưởng nhóm mới có quyền kích thành viên.")
+            if (member.uid == uid || member.isOwner) throw IllegalStateException("Không thể kích Trưởng nhóm.")
+            _isSyncing.value = true
+            _members.value = _members.value.filterNot { it.uid == member.uid }
+            kickedUids = (kickedUids + member.uid).distinct()
+            val ok = pushSnapshotInternal(code, _teamName.value, _adminPin.value, installations, history, true)
+            if (!ok) throw IllegalStateException("Không cập nhật được danh sách thành viên.")
+            "Đã mời ${member.displayName} ra khỏi nhóm."
+        }.onFailure {
+            _lastError.value = it.message
+        }.also {
+            _isSyncing.value = false
+        }
+    }
+
+    fun clearUnseenRemote() {
+        _unseenRemoteCount.value = 0
+    }
+
+    fun markUnseenRemote() {
+        _unseenRemoteCount.value = _unseenRemoteCount.value + 1
+    }
+
+    fun deleteOwnedTeam(code: String) {
+        val updated = _ownedTeams.value.filterNot { it.code == code }
+        saveOwnedTeams(updated)
+    }
+
+    fun formatLastActive(ts: Long): String {
+        val diffSec = ((System.currentTimeMillis() - ts) / 1000L).coerceAtLeast(0L)
+        return when {
+            diffSec < 120 -> "Online • Vừa xong"
+            diffSec < 3600 -> "${diffSec / 60} phút trước"
+            diffSec < 86400 -> "${diffSec / 3600} giờ trước"
+            else -> "${diffSec / 86400} ngày trước"
+        }
+    }
+
+    suspend fun transferOwnership(
+        target: TeamMember,
+        installations: List<BoxInstallation>,
+        history: List<InstallationHistoryEntry>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val code = _teamCode.value
+            if (code.isBlank() || !_isOwner.value) throw IllegalStateException("Chỉ Trưởng nhóm mới chuyển quyền được.")
+            _isSyncing.value = true
+            _members.value = _members.value.map {
+                it.copy(isOwner = (it.uid == target.uid))
+            }.sortedByDescending { it.isOwner }
+            _isOwner.value = false
+            prefs.edit().putBoolean(KEY_IS_OWNER, false).apply()
+            val token = ensureAnonymousAuth()
+            val fields = JsonObject().apply {
+                add("ownerUid", strField(target.uid))
+                add("membersJson", strField(gson.toJson(_members.value)))
+                add("updatedAt", strField(nowIso()))
+            }
+            val body = JsonObject().apply { add("fields", fields) }
+            httpJson("PATCH", teamDocUrl(code) + "?updateMask.fieldPaths=ownerUid&updateMask.fieldPaths=membersJson&updateMask.fieldPaths=updatedAt", body.toString(), token)
+            "Đã chuyển quyền Trưởng nhóm cho ${target.displayName}."
+        }.onFailure {
+            _lastError.value = it.message
+        }.also {
+            _isSyncing.value = false
+        }
+    }
+
+    suspend fun rotateTeamCode(
+        installations: List<BoxInstallation>,
+        history: List<InstallationHistoryEntry>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val oldCode = _teamCode.value
+            if (oldCode.isBlank() || !_isOwner.value) throw IllegalStateException("Chỉ Trưởng nhóm mới đổi được mã mời.")
+            _isSyncing.value = true
+            val newCode = generate6Digits()
+            val ok = pushSnapshotInternal(newCode, _teamName.value, _adminPin.value, installations, history, true)
+            if (!ok) throw IllegalStateException("Không tạo được mã nhóm mới.")
+            val updatedOwned = _ownedTeams.value.map {
+                if (it.code == oldCode) it.copy(code = newCode) else it
+            }
+            saveOwnedTeams(updatedOwned)
+            activateTeam(newCode, _teamName.value, true, _adminPin.value)
+            _lastSyncText.value = "Đã đổi sang mã $newCode"
+            "Đã đổi mã mời nhóm: $oldCode → $newCode"
+        }.onFailure {
+            _lastError.value = it.message
+        }.also {
+            _isSyncing.value = false
+        }
     }
 }

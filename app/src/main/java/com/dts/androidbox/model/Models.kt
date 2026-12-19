@@ -82,7 +82,8 @@ data class BoxInstallation(
     val note: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
-    val installedAt: Long = System.currentTimeMillis()
+    val installedAt: Long = System.currentTimeMillis(),
+    val photoUris: List<String>? = null
 ) {
     val hasLocation: Boolean get() = latitude != null && longitude != null
 }
@@ -107,6 +108,14 @@ data class ADBMacro(
     val id: String = UUID.randomUUID().toString().uppercase(),
     val title: String,
     val command: String
+)
+
+data class TeamMember(
+    val uid: String,
+    val displayName: String,
+    val isOwner: Boolean = false,
+    val joinedAt: Long = System.currentTimeMillis(),
+    val lastActiveAt: Long = System.currentTimeMillis()
 )
 
 data class OwnedTeamInfo(

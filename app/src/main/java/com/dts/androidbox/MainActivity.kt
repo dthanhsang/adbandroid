@@ -52,6 +52,7 @@ import com.dts.androidbox.adb.DirectADBClient
 import com.dts.androidbox.model.*
 import com.dts.androidbox.service.*
 import com.dts.androidbox.ui.theme.DtsTheme
+import com.dts.androidbox.ui.LiveMACScannerDialog
 import com.dts.androidbox.ui.theme.LocalDtsPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -148,6 +149,9 @@ private fun DtsAppRoot(
         if (teamCode.isNotBlank()) {
             firebaseSync.startAutoPolling(scope) { remote ->
                 boxStore.applyRemoteTeamData(remote.installations, remote.history)
+                if (currentTab != DtsTab.INSTALL) {
+                    firebaseSync.markUnseenRemote()
+                }
             }
         } else {
             firebaseSync.stopAutoPolling()
@@ -307,6 +311,8 @@ private fun DtsAppRoot(
                         boxStore = boxStore,
                         firebaseSync = firebaseSync,
                         locationService = locationService,
+                        adbClient = adbClient,
+                        connectedHost = connectedHost,
                         installations = installations,
                         history = history,
                         displayName = displayName,
@@ -912,6 +918,8 @@ private fun InstallTab(
     boxStore: BoxStore,
     firebaseSync: FirebaseTeamSync,
     locationService: LocationService,
+    adbClient: DirectADBClient,
+    connectedHost: String?,
     installations: List<BoxInstallation>,
     history: List<InstallationHistoryEntry>,
     displayName: String,
@@ -922,14 +930,19 @@ private fun InstallTab(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var subTab by remember { mutableIntStateOf(0) } // 0: Nhập mới | 1: Danh sách | 2: Nhóm
+    val unseenCount by firebaseSync.unseenRemoteCount.collectAsState()
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 6.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Nhập mới", "Danh sách (${installations.size})", "Nhóm").forEachIndexed { idx, label ->
+            val listLabel = if (unseenCount > 0) "Danh sách (${installations.size}) • +$unseenCount" else "Danh sách (${installations.size})"
+            listOf("Nhập mới", listLabel, "Nhóm").forEachIndexed { idx, label ->
                 FilterChip(
                     selected = subTab == idx,
-                    onClick = { subTab = idx },
-                    label = { Text(label) },
+                    onClick = {
+                        subTab = idx
+                        if (idx == 1) firebaseSync.clearUnseenRemote()
+                    },
+                    label = { Text(label, maxLines = 1, fontSize = 11.sp) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -941,6 +954,8 @@ private fun InstallTab(
                 context = context,
                 boxStore = boxStore,
                 locationService = locationService,
+                adbClient = adbClient,
+                connectedHost = connectedHost,
                 displayName = displayName,
                 onSaved = {
                     onDataChanged()
@@ -975,6 +990,8 @@ private fun InstallNewForm(
     context: Context,
     boxStore: BoxStore,
     locationService: LocationService,
+    adbClient: DirectADBClient,
+    connectedHost: String?,
     displayName: String,
     onSaved: () -> Unit,
     onToast: (String) -> Unit
@@ -991,6 +1008,15 @@ private fun InstallNewForm(
     var email by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var gpsLoading by remember { mutableStateOf(false) }
+    var showLiveScanner by remember { mutableStateOf(false) }
+    var photoUris by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && photoUris.size < 2) {
+            photoUris = photoUris + uri.toString()
+            onToast("Đã đính kèm ảnh (${photoUris.size}/2)")
+        }
+    }
 
     val isDup = remember(mac) { boxStore.isDuplicateMac(mac) }
 
@@ -1076,6 +1102,43 @@ private fun InstallNewForm(
             if (isDup) {
                 Text("Cảnh báo: MAC này đã tồn tại trong danh sách đang hoạt động!", fontSize = 11.sp, color = palette.danger)
             }
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { showLiveScanner = true },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Quét QR/MAC", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (connectedHost == null) {
+                            onToast("Chưa kết nối ADB với TV Box")
+                        } else {
+                            scope.launch {
+                                runCatching {
+                                    val fetchedMac = adbClient.shell("cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address").trim()
+                                    val model = adbClient.shell("getprop ro.product.model").trim()
+                                    val ver = adbClient.shell("getprop ro.build.version.release").trim()
+                                    if (fetchedMac.contains(":")) mac = fetchedMac.uppercase()
+                                    val info = listOfNotNull(model.takeIf { it.isNotBlank() }, ver.takeIf { it.isNotBlank() }?.let { "Android $it" }).joinToString(" • ")
+                                    if (info.isNotBlank() && !note.contains(info)) {
+                                        note = if (note.isBlank()) info else "$note | $info"
+                                    }
+                                    onToast("Đã lấy thông tin từ Box: ${fetchedMac.uppercase()}")
+                                }.onFailure { onToast("Không đọc được từ Box: ${it.message}") }
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Lấy từ Box", fontSize = 12.sp)
+                }
+            }
 
             Spacer(Modifier.height(10.dp))
             Text("Chọn dịch vụ", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.textPrimary)
@@ -1124,8 +1187,47 @@ private fun InstallNewForm(
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 3
             )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("Khách hẹn lắp lại", "Dây HDMI lỗi", "Nguồn yếu", "Mạng chập chờn").forEach { tag ->
+                    AssistChip(
+                        onClick = {
+                            note = if (note.isBlank()) tag else if (note.contains(tag)) note else "$note, $tag"
+                        },
+                        label = { Text(tag, fontSize = 11.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { photoPicker.launch("image/*") },
+                    enabled = photoUris.size < 2
+                ) {
+                    Icon(Icons.Default.AddAPhoto, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Đính kèm ảnh (${photoUris.size}/2)", fontSize = 12.sp)
+                }
+                if (photoUris.isNotEmpty()) {
+                    TextButton(onClick = { photoUris = emptyList() }) { Text("Xoá ảnh", fontSize = 11.sp, color = palette.danger) }
+                }
+            }
 
             Spacer(Modifier.height(12.dp))
+            if (showLiveScanner) {
+                LiveMACScannerDialog(
+                    onDetected = { scanned ->
+                        mac = scanned
+                        showLiveScanner = false
+                        onToast("Đã nhận diện MAC: $scanned")
+                    },
+                    onDismiss = { showLiveScanner = false }
+                )
+            }
+
             Button(
                 onClick = {
                     val normMac = boxStore.normalizeMac(mac)
@@ -1143,7 +1245,8 @@ private fun InstallNewForm(
                             email = email.trim().ifBlank { null },
                             note = note.trim().ifBlank { null },
                             latitude = lat,
-                            longitude = lon
+                            longitude = lon,
+                            photoUris = photoUris.takeIf { it.isNotEmpty() }
                         ),
                         updatedBy = displayName
                     )
@@ -1154,6 +1257,7 @@ private fun InstallNewForm(
                     note = ""
                     lat = null
                     lon = null
+                    photoUris = emptyList()
                     onSaved()
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -1176,15 +1280,35 @@ private fun InstallListView(
     val palette = LocalDtsPalette.current
     val context = LocalContext.current
     var filterIdx by remember { mutableIntStateOf(0) } // 0..3 services, 4 = Đã thu hồi
+    var searchQuery by remember { mutableStateOf("") }
+    var dateFilterIdx by remember { mutableIntStateOf(0) } // 0: Tất cả, 1: Hôm nay, 2: 7 ngày, 3: 30 ngày
     var actionTarget by remember { mutableStateOf<BoxInstallation?>(null) }
     var editTarget by remember { mutableStateOf<BoxInstallation?>(null) }
     var showHistory by remember { mutableStateOf(false) }
 
-    val qte = installations.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.INTERNATIONAL }
-    val nhat = installations.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.JAPANESE }
-    val newhome = installations.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.NEWHOME }
-    val sakura = installations.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.SAKURA }
-    val retrieved = installations.filter { it.actionType == InstallationActionType.RETRIEVE }
+    val nowMs = System.currentTimeMillis()
+    val filteredByDate = installations.filter { item ->
+        when (dateFilterIdx) {
+            1 -> nowMs - item.installedAt <= 86_400_000L
+            2 -> nowMs - item.installedAt <= 7 * 86_400_000L
+            3 -> nowMs - item.installedAt <= 30 * 86_400_000L
+            else -> true
+        }
+    }.filter { item ->
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) true
+        else item.macAddress.lowercase().contains(q) ||
+            item.address.lowercase().contains(q) ||
+            item.room.orEmpty().lowercase().contains(q) ||
+            item.email.orEmpty().lowercase().contains(q) ||
+            item.note.orEmpty().lowercase().contains(q)
+    }
+
+    val qte = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.INTERNATIONAL }
+    val nhat = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.JAPANESE }
+    val newhome = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.NEWHOME }
+    val sakura = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.SAKURA }
+    val retrieved = filteredByDate.filter { it.actionType == InstallationActionType.RETRIEVE }
 
     val currentList = when (filterIdx) {
         0 -> qte
@@ -1195,6 +1319,23 @@ private fun InstallListView(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Tìm MAC, địa chỉ, phòng, email, ghi chú…", fontSize = 12.sp) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("Tất cả", "Hôm nay", "7 ngày", "30 ngày").forEachIndexed { idx, lbl ->
+                FilterChip(selected = dateFilterIdx == idx, onClick = { dateFilterIdx = idx }, label = { Text(lbl, fontSize = 11.sp) })
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1315,14 +1456,26 @@ private fun InstallListView(
         var room by remember { mutableStateOf(target.room.orEmpty()) }
         var email by remember { mutableStateOf(target.email.orEmpty()) }
         var note by remember { mutableStateOf(target.note.orEmpty()) }
+        var showEditLiveScan by remember { mutableStateOf(false) }
         val isDup = remember(mac) { boxStore.isDuplicateMac(mac, excludeId = target.id) }
+        if (showEditLiveScan) {
+            LiveMACScannerDialog(
+                onDetected = { scanned -> mac = scanned; showEditLiveScan = false },
+                onDismiss = { showEditLiveScan = false }
+            )
+        }
 
         AlertDialog(
             onDismissRequest = { editTarget = null },
             title = { Text("Chỉnh sửa thông tin Box") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    OutlinedTextField(value = mac, onValueChange = { mac = it }, label = { Text("MAC") }, singleLine = true, isError = isDup)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(value = mac, onValueChange = { mac = it }, label = { Text("MAC") }, singleLine = true, isError = isDup, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { showEditLiveScan = true }) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = "Quét MAC", tint = palette.accent)
+                        }
+                    }
                     if (isDup) Text("MAC trùng với box khác!", fontSize = 11.sp, color = palette.danger)
                     OutlinedTextField(value = addr, onValueChange = { addr = it }, label = { Text("Địa chỉ") })
                     OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text("Phòng") }, singleLine = true)
@@ -1394,7 +1547,11 @@ private fun TeamGroupView(
     val isOwner by firebaseSync.isOwner.collectAsState()
     val adminPin by firebaseSync.adminPin.collectAsState()
     val ownedTeams by firebaseSync.ownedTeams.collectAsState()
+    val members by firebaseSync.members.collectAsState()
     val isSyncing by firebaseSync.isSyncing.collectAsState()
+    val pendingQueue by firebaseSync.pendingQueueCount.collectAsState()
+    var kickTarget by remember { mutableStateOf<TeamMember?>(null) }
+    var transferTarget by remember { mutableStateOf<TeamMember?>(null) }
     val lastSyncText by firebaseSync.lastSyncText.collectAsState()
     val lastError by firebaseSync.lastError.collectAsState()
 
@@ -1422,10 +1579,27 @@ private fun TeamGroupView(
                     Text("PIN Trưởng nhóm: $adminPin", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = palette.warning)
                 }
                 Text(lastSyncText, fontSize = 12.sp, color = palette.textSecondary)
+                if (pendingQueue > 0) {
+                    Text("Đang chờ đẩy lên Cloud: $pendingQueue thay đổi (Offline Queue)", fontSize = 11.sp, color = palette.warning, fontWeight = FontWeight.SemiBold)
+                }
                 if (!lastError.isNullOrBlank()) {
                     Text(lastError.orEmpty(), fontSize = 11.sp, color = palette.danger)
                 }
                 Spacer(Modifier.height(8.dp))
+                if (isOwner) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                firebaseSync.rotateTeamCode(installations, history)
+                                    .onSuccess { onToast(it) }
+                                    .onFailure { onToast(it.message ?: "Lỗi đổi mã") }
+                            }
+                        },
+                        enabled = !isSyncing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Đổi mã mời 6 số (thu hồi mã cũ)", fontSize = 12.sp) }
+                    Spacer(Modifier.height(6.dp))
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
@@ -1440,6 +1614,93 @@ private fun TeamGroupView(
                     OutlinedButton(onClick = { firebaseSync.leaveTeam() }) { Text("Rời nhóm") }
                 }
             }
+        }
+
+        if (teamCode.isNotBlank()) {
+            GlassCard {
+                Text("Thành viên nhóm (${members.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                if (members.isEmpty()) {
+                    Text("Chưa tải được danh sách thành viên — hãy bấm Đồng bộ ngay.", fontSize = 12.sp, color = palette.textSecondary)
+                } else {
+                    members.forEach { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = m.displayName + if (m.uid == firebaseSync.currentUid) " (Bạn)" else "",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "${if (m.isOwner) "Trưởng nhóm" else "Thành viên"} • ${firebaseSync.formatLastActive(m.lastActiveAt)}",
+                                    fontSize = 11.sp,
+                                    color = if (m.isOwner) palette.warning else palette.accent
+                                )
+                            }
+                            if (isOwner && !m.isOwner && m.uid != firebaseSync.currentUid) {
+                                Row {
+                                    TextButton(onClick = { transferTarget = m }) {
+                                        Text("Trao quyền", color = palette.accent, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { kickTarget = m }) {
+                                        Text("Kích", color = palette.danger, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        transferTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { transferTarget = null },
+                title = { Text("Chuyển quyền Trưởng nhóm") },
+                text = { Text("Chuyển quyền Trưởng nhóm cho "${target.displayName}"? Bạn sẽ trở thành Thành viên.") },
+                confirmButton = {
+                    Button(onClick = {
+                        scope.launch {
+                            firebaseSync.transferOwnership(target, installations, history)
+                                .onSuccess { onToast(it) }
+                                .onFailure { onToast(it.message ?: "Lỗi chuyển quyền") }
+                            transferTarget = null
+                        }
+                    }) { Text("Xác nhận") }
+                },
+                dismissButton = { TextButton(onClick = { transferTarget = null }) { Text("Huỷ") } }
+            )
+        }
+
+        kickTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { kickTarget = null },
+                title = { Text("Kích thành viên") },
+                text = { Text("Bạn có chắc muốn mời "${target.displayName}" ra khỏi nhóm? Người này sẽ tự động rời nhóm trong vài giây.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                firebaseSync.kickMember(target, installations, history)
+                                    .onSuccess { onToast(it) }
+                                    .onFailure { onToast(it.message ?: "Lỗi kích thành viên") }
+                                kickTarget = null
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger)
+                    ) { Text("Kích ra") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { kickTarget = null }) { Text("Huỷ") }
+                }
+            )
         }
 
         GlassCard {
@@ -1519,7 +1780,14 @@ private fun TeamGroupView(
                             Text(t.name, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Text("Mã: ${t.code} • PIN: ${t.adminPin}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textSecondary)
                         }
-                        StatusChip(label = if (t.code == teamCode) "Đang mở" else "Mở", color = palette.accent)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatusChip(label = if (t.code == teamCode) "Đang mở" else "Mở", color = palette.accent)
+                            if (t.code != teamCode) {
+                                IconButton(onClick = { firebaseSync.deleteOwnedTeam(t.code); onToast("Đã ẩn nhóm ${t.name}") }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Xoá nhóm", tint = palette.danger, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1558,10 +1826,84 @@ private fun BackupTab(
         context.startActivity(Intent.createChooser(intent, "Chia sẻ file DTS"))
     }
 
+    val activeBoxes = installations.filter { it.actionType != InstallationActionType.RETRIEVE }
+    val retrievedCount = installations.count { it.actionType == InstallationActionType.RETRIEVE }
+    val todayCount = installations.count { System.currentTimeMillis() - it.installedAt <= 86_400_000L }
+    val weekCount = installations.count { System.currentTimeMillis() - it.installedAt <= 7 * 86_400_000L }
+    val memberStats = history.groupBy { it.updatedBy?.ifBlank { "Ẩn danh" } ?: "Ẩn danh" }
+        .map { (name, items) -> name to items.size }
+        .sortedByDescending { it.second }
+
+    fun buildShiftSummary(): String {
+        val dateStr = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN")).format(Date())
+        val bySvc = BoxServiceType.entries.joinToString("\n") { svc ->
+            "• ${svc.label}: ${activeBoxes.count { it.service == svc }}"
+        }
+        val byMem = memberStats.take(5).joinToString("\n") { (n, c) -> "• $n: $c thao tác" }
+        return buildString {
+            appendLine("BÁO CÁO CA LÀM VIỆC DTS ($dateStr)")
+            appendLine("- Hôm nay: $todayCount | 7 ngày: $weekCount | Tổng: ${installations.size}")
+            appendLine("- Đang chạy: ${activeBoxes.size} | Đã thu hồi: $retrievedCount")
+            appendLine("Theo dịch vụ:")
+            appendLine(bySvc)
+            if (byMem.isNotBlank()) {
+                appendLine("Theo thành viên:")
+                appendLine(byMem)
+            }
+        }.trim()
+    }
+
     Column(
-        modifier = Modifier.fillMaxSize().padding(14.dp),
+        modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        GlassCard {
+            Text("Thống kê nhanh", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(6.dp))
+            Text("Hôm nay: $todayCount • 7 ngày: $weekCount • Đã thu hồi: $retrievedCount", fontSize = 12.sp, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            BoxServiceType.entries.forEach { svc ->
+                val count = activeBoxes.count { it.service == svc }
+                val ratio = if (activeBoxes.isNotEmpty()) count.toFloat() / activeBoxes.size.toFloat() else 0f
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(svc.shortLabel, fontSize = 12.sp, color = palette.textPrimary)
+                    Text("$count", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = palette.accent)
+                }
+                LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)))
+            }
+            if (memberStats.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text("Hoạt động theo thành viên", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.textPrimary)
+                memberStats.take(5).forEach { (name, count) ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(name, fontSize = 12.sp, color = palette.textSecondary)
+                        Text("$count thao tác", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("DTS Shift Summary", buildShiftSummary()))
+                        onToast("Đã sao chép tổng kết ca làm việc")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Copy tổng kết", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, buildShiftSummary())
+                        }
+                        context.startActivity(Intent.createChooser(intent, "Gửi báo cáo ca"))
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Gửi Zalo/Tele", fontSize = 12.sp) }
+            }
+        }
+
         GlassCard {
             Text("Xuất báo cáo Excel (.xlsx)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
             Text("4 sheet: BaoCao ADB, BaoCao LapDat, NhatKy ThayDoi, ThongKe.", fontSize = 12.sp, color = palette.textSecondary)

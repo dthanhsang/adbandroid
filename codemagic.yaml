@@ -1,0 +1,32 @@
+workflows:
+  dts-android-apk:
+    name: DTS Android APK (Debug + Release không ký)
+    max_build_duration: 30
+    instance_type: linux_x2
+    environment:
+      java: 17
+    scripts:
+      - name: Chuẩn bị Gradle Wrapper (nếu thiếu)
+        script: |
+          set -euo pipefail
+          if [ ! -f "./gradlew" ]; then
+            if command -v gradle >/dev/null 2>&1; then
+              gradle wrapper --gradle-version 8.7
+            else
+              echo "Không tìm thấy gradle CLI trên máy build"
+              exit 1
+            fi
+          fi
+          chmod +x ./gradlew
+      - name: Build Debug APK (cài đặt trực tiếp)
+        script: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/debug/*.apk
+      - name: Build Release APK (unsigned)
+        script: |
+          set -euo pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace
+          ls -lh app/build/outputs/apk/release/*.apk
+    artifacts:
+      - app/build/outputs/apk/**/*.apk

@@ -291,7 +291,7 @@ fun LiveMACScannerDialog(
                             color = if (detectedMac != null) Color(0xFF22C55E) else Color.White
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(statusText, fontSize = 12.sp, color = Color.White.copy(alpha = 0.88))
+                        Text(statusText, fontSize = 12.sp, color = Color.White.copy(alpha = 0.88f))
                     }
                 }
             }

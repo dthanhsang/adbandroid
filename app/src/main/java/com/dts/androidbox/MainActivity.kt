@@ -1664,7 +1664,7 @@ private fun TeamGroupView(
             AlertDialog(
                 onDismissRequest = { transferTarget = null },
                 title = { Text("Chuyển quyền Trưởng nhóm") },
-                text = { Text("Chuyển quyền Trưởng nhóm cho "${target.displayName}"? Bạn sẽ trở thành Thành viên.") },
+                text = { Text("Chuyển quyền Trưởng nhóm cho \"${target.displayName}\"? Bạn sẽ trở thành Thành viên.") },
                 confirmButton = {
                     Button(onClick = {
                         scope.launch {
@@ -1683,7 +1683,7 @@ private fun TeamGroupView(
             AlertDialog(
                 onDismissRequest = { kickTarget = null },
                 title = { Text("Kích thành viên") },
-                text = { Text("Bạn có chắc muốn mời "${target.displayName}" ra khỏi nhóm? Người này sẽ tự động rời nhóm trong vài giây.") },
+                text = { Text("Bạn có chắc muốn mời \"${target.displayName}\" ra khỏi nhóm? Người này sẽ tự động rời nhóm trong vài giây.") },
                 confirmButton = {
                     Button(
                         onClick = {

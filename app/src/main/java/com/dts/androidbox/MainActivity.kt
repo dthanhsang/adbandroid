@@ -250,10 +250,10 @@ private fun DtsAppRoot(
                 if (GitHubUpdateChecker.isNewerVersion(rel.tagName, currentVersionName)) {
                     availableUpdate = rel
                 } else if (!silent) {
-                    showToast("Bạn đang dùng bản mới nhất (v$currentVersionName)")
+                    statusToast = "Bạn đang dùng bản mới nhất (v$currentVersionName)"
                 }
             }.onFailure {
-                if (!silent) showToast("Không kiểm tra được bản cập nhật lúc này")
+                if (!silent) statusToast = "Không kiểm tra được bản cập nhật lúc này"
             }
         }
     }

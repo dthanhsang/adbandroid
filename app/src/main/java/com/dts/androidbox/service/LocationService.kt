@@ -12,6 +12,8 @@ import android.os.Bundle
 import android.os.Looper
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -23,7 +25,8 @@ import kotlin.coroutines.resume
 data class ResolvedAddress(
     val latitude: Double,
     val longitude: Double,
-    val addressText: String? // null nếu chỉ lấy được tọa độ, không bao giờ đổ số thô vào ô địa chỉ
+    val addressText: String?, // null nếu chỉ lấy được tọa độ
+    val accuracyMeters: Float? = null
 )
 
 class LocationService(private val context: Context) {
@@ -41,105 +44,190 @@ class LocationService(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun getCurrentAddress(): ResolvedAddress? = withContext(Dispatchers.IO) {
+    suspend fun getCurrentAddress(forceFresh: Boolean = false): ResolvedAddress? = withContext(Dispatchers.IO) {
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return@withContext null
 
-        val providers = listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        )
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+            add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
+
         var best: Location? = null
+        val now = System.currentTimeMillis()
         for (p in providers) {
             val loc = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            val ageMs = now - loc.time
+            if (ageMs > 5 * 60_000L && best != null) continue
             if (best == null || loc.accuracy < best.accuracy) {
                 best = loc
             }
         }
 
-        // Nếu chưa có vị trí hoặc cache đã cũ > 2 phút -> yêu cầu lấy vị trí mới trực tiếp
-        val isStale = best == null || (System.currentTimeMillis() - best.time) > 120_000L
-        if (isStale) {
-            val fresh = requestFreshLocation(lm)
-            if (fresh != null) best = fresh
-        }
+        val needsFresh = forceFresh ||
+            best == null ||
+            (now - best.time) > 30_000L ||
+            best.accuracy > 25f
 
-        val loc = best ?: return@withContext null
-        val text = reverseGeocode(loc.latitude, loc.longitude)
-        ResolvedAddress(loc.latitude, loc.longitude, text)
-    }
-
-    @SuppressLint("MissingPermission")
-    private suspend fun requestFreshLocation(lm: LocationManager): Location? {
-        val provider = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) ->
-                LocationManager.FUSED_PROVIDER
-            runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) ->
-                LocationManager.NETWORK_PROVIDER
-            runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false) ->
-                LocationManager.GPS_PROVIDER
-            else -> return null
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            return withTimeoutOrNull(8000L) {
-                suspendCancellableCoroutine<Location?> { cont ->
-                    runCatching {
-                        lm.getCurrentLocation(
-                            provider,
-                            null,
-                            context.mainExecutor
-                        ) { loc ->
-                            if (cont.isActive) cont.resume(loc)
-                        }
-                    }.onFailure {
-                        if (cont.isActive) cont.resume(null)
-                    }
+        if (needsFresh) {
+            val fresh = requestBestFreshLocation(lm)
+            if (fresh != null) {
+                best = if (best == null || fresh.accuracy <= best.accuracy || (now - best.time) > 30_000L) {
+                    fresh
+                } else {
+                    best
                 }
             }
         }
 
-        // Fallback cho Android 8–10 (API 26–29)
-        return withTimeoutOrNull(8000L) {
-            suspendCancellableCoroutine<Location?> { cont ->
-                val listener = object : LocationListener {
-                    override fun onLocationChanged(location: Location) {
-                        runCatching { lm.removeUpdates(this) }
-                        if (cont.isActive) cont.resume(location)
-                    }
+        val loc = best ?: return@withContext null
+        val text = reverseGeocode(loc.latitude, loc.longitude)
+        ResolvedAddress(
+            latitude = loc.latitude,
+            longitude = loc.longitude,
+            addressText = text,
+            accuracyMeters = if (loc.hasAccuracy()) loc.accuracy else null
+        )
+    }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-                    override fun onProviderEnabled(provider: String) {}
-                    override fun onProviderDisabled(provider: String) {}
+    @SuppressLint("MissingPermission")
+    private suspend fun requestBestFreshLocation(lm: LocationManager): Location? {
+        val activeProviders = buildList {
+            if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+            ) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                add(LocationManager.NETWORK_PROVIDER)
+            }
+        }.distinct()
+
+        if (activeProviders.isEmpty()) return null
+
+        // Lắng nghe song song các provider trong tối đa 6.5s để chốt độ chính xác cao nhất (số nhà / ngõ ngách)
+        return withTimeoutOrNull(6500L) {
+            suspendCancellableCoroutine<Location?> { cont ->
+                var bestSoFar: Location? = null
+                var finishedCount = 0
+                val lock = Any()
+                val listeners = mutableListOf<LocationListener>()
+
+                fun cleanup() {
+                    listeners.forEach { l -> runCatching { lm.removeUpdates(l) } }
+                    listeners.clear()
                 }
-                cont.invokeOnCancellation { runCatching { lm.removeUpdates(listener) } }
-                runCatching {
-                    lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
-                }.onFailure {
-                    if (cont.isActive) cont.resume(null)
+
+                cont.invokeOnCancellation { cleanup() }
+
+                val handler = android.os.Handler(Looper.getMainLooper())
+                val finishRunnable = Runnable {
+                    synchronized(lock) {
+                        if (cont.isActive && bestSoFar != null) {
+                            cleanup()
+                            cont.resume(bestSoFar)
+                        }
+                    }
+                }
+
+                fun consider(loc: Location) {
+                    var shouldResume: Location? = null
+                    synchronized(lock) {
+                        if (bestSoFar == null || loc.accuracy < bestSoFar!!.accuracy) {
+                            bestSoFar = loc
+                        }
+                        if (bestSoFar!!.accuracy <= 12f && cont.isActive) {
+                            shouldResume = bestSoFar
+                        } else if (bestSoFar != null) {
+                            // Nếu đã có vị trí chấp nhận được, đợi thêm tối đa 1.5s xem GPS vệ tinh có chốt nét hơn không
+                            handler.removeCallbacks(finishRunnable)
+                            handler.postDelayed(finishRunnable, 1500L)
+                        }
+                    }
+                    if (shouldResume != null) {
+                        handler.removeCallbacks(finishRunnable)
+                        cleanup()
+                        if (cont.isActive) cont.resume(shouldResume)
+                    }
+                }
+
+                for (provider in activeProviders) {
+                    val listener = object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            consider(location)
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {
+                            synchronized(lock) {
+                                finishedCount++
+                                if (finishedCount >= activeProviders.size && cont.isActive) {
+                                    cleanup()
+                                    cont.resume(bestSoFar)
+                                }
+                            }
+                        }
+                    }
+                    listeners.add(listener)
+                    runCatching {
+                        lm.requestLocationUpdates(
+                            provider,
+                            0L,
+                            0f,
+                            listener,
+                            Looper.getMainLooper()
+                        )
+                    }.onFailure {
+                        synchronized(lock) {
+                            finishedCount++
+                            if (finishedCount >= activeProviders.size && cont.isActive) {
+                                cleanup()
+                                cont.resume(bestSoFar)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     /**
-     * Giải mã địa chỉ 2 tầng:
-     * 1) Android Geocoder (vi-VN)
-     * 2) OpenStreetMap Nominatim fallback (chi tiết số nhà, ngõ, đường, phường/xã, quận/huyện)
+     * Giải mã địa chỉ chi tiết đến từng số nhà / ngõ ngách:
+     * Chạy Android Geocoder (tối đa 3 kết quả) và đối chiếu với OpenStreetMap Nominatim (zoom=18)
+     * nếu thiếu số nhà hoặc ngõ/ngách.
      */
     suspend fun reverseGeocode(lat: Double, lon: Double): String? = withContext(Dispatchers.IO) {
-        val fromSystem = reverseGeocodeSystem(lat, lon)
-        if (!fromSystem.isNullOrBlank() && !looksLikeCoordinates(fromSystem)) {
-            return@withContext fromSystem
+        coroutineScope {
+            val sysDeferred = async { reverseGeocodeSystem(lat, lon) }
+            val fromSystem = sysDeferred.await()
+
+            if (!fromSystem.isNullOrBlank() && hasHouseOrAlleyDetail(fromSystem) && !looksLikeCoordinates(fromSystem)) {
+                return@coroutineScope fromSystem
+            }
+
+            val fromOsm = reverseGeocodeNominatim(lat, lon)
+            when {
+                !fromOsm.isNullOrBlank() && hasHouseOrAlleyDetail(fromOsm) && !looksLikeCoordinates(fromOsm) -> fromOsm
+                !fromOsm.isNullOrBlank() && (fromSystem.isNullOrBlank() || fromOsm.length > fromSystem.length + 6) -> fromOsm
+                !fromSystem.isNullOrBlank() && !looksLikeCoordinates(fromSystem) -> fromSystem
+                !fromOsm.isNullOrBlank() && !looksLikeCoordinates(fromOsm) -> fromOsm
+                else -> null
+            }
         }
-        val fromOsm = reverseGeocodeNominatim(lat, lon)
-        if (!fromOsm.isNullOrBlank() && !looksLikeCoordinates(fromOsm)) {
-            return@withContext fromOsm
-        }
-        null
+    }
+
+    private fun hasHouseOrAlleyDetail(text: String): Boolean {
+        val lower = text.lowercase(Locale("vi", "VN"))
+        val hasAlley = listOf("ngõ", "ngách", "hẻm", "kiệt", "số ", "tổ ", "khu ", "lô ", "phòng ").any { lower.contains(it) }
+        val startsWithNumber = Regex("""^\s*\d+[/\-\w]*\s+""").containsMatchIn(text)
+        return hasAlley || startsWithNumber
     }
 
     @Suppress("DEPRECATION")
@@ -150,7 +238,7 @@ class LocationService(private val context: Context) {
             withTimeoutOrNull(4500L) {
                 suspendCancellableCoroutine { cont ->
                     runCatching {
-                        geocoder.getFromLocation(lat, lon, 1) { res ->
+                        geocoder.getFromLocation(lat, lon, 3) { res ->
                             if (cont.isActive) cont.resume(res)
                         }
                     }.onFailure {
@@ -159,30 +247,55 @@ class LocationService(private val context: Context) {
                 }
             }
         } else {
-            runCatching { geocoder.getFromLocation(lat, lon, 1) }.getOrNull()
+            runCatching { geocoder.getFromLocation(lat, lon, 3) }.getOrNull()
         }
-        val addr = list?.firstOrNull() ?: return null
-        val line = addr.getAddressLine(0)?.trim()
-        if (!line.isNullOrEmpty() && !looksLikeCoordinates(line)) return line
+        if (list.isNullOrEmpty()) return null
 
+        // Chấm điểm từng kết quả để ưu tiên địa chỉ có số nhà / ngõ / ngách chi tiết nhất
+        val candidates = list.mapNotNull { addr -> formatAndroidAddress(addr) }
+            .filter { !looksLikeCoordinates(it) }
+        return candidates.maxByOrNull { s ->
+            var score = s.length
+            if (hasHouseOrAlleyDetail(s)) score += 100
+            if (Regex("""\b\d+[/\-]?\d*\b""").containsMatchIn(s)) score += 25
+            score
+        }
+    }
+
+    private fun formatAndroidAddress(addr: Address): String? {
+        val house = addr.subThoroughfare?.trim()?.takeIf { it.isNotEmpty() }
+            ?: addr.featureName?.trim()?.takeIf {
+                it.isNotEmpty() && it.length <= 16 && it.any { c -> c.isDigit() } && !looksLikeCoordinates(it)
+            }
+        val street = addr.thoroughfare?.trim()?.takeIf { it.isNotEmpty() }
+        val streetLine = listOfNotNull(house, street).joinToString(" ").trim().takeIf { it.isNotEmpty() }
+
+        val fullLine = addr.getAddressLine(0)?.trim()?.takeIf { it.isNotEmpty() && !looksLikeCoordinates(it) }
         val parts = listOfNotNull(
-            addr.subThoroughfare,
-            addr.thoroughfare,
-            addr.subLocality,
-            addr.locality,
-            addr.subAdminArea,
-            addr.adminArea
-        ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        return parts.joinToString(", ").ifBlank { null }
+            streetLine,
+            addr.subLocality?.trim()?.takeIf { it.isNotEmpty() },
+            addr.locality?.trim()?.takeIf { it.isNotEmpty() },
+            addr.subAdminArea?.trim()?.takeIf { it.isNotEmpty() },
+            addr.adminArea?.trim()?.takeIf { it.isNotEmpty() }
+        ).distinct()
+
+        val joined = parts.joinToString(", ").trim()
+        return when {
+            !fullLine.isNullOrBlank() && hasHouseOrAlleyDetail(fullLine) -> fullLine
+            joined.isNotBlank() && fullLine.isNullOrBlank() -> joined
+            !fullLine.isNullOrBlank() && fullLine.length >= joined.length -> fullLine
+            joined.isNotBlank() -> joined
+            else -> fullLine
+        }
     }
 
     private fun reverseGeocodeNominatim(lat: Double, lon: Double): String? = runCatching {
-        val urlStr = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon&accept-language=vi&addressdetails=1"
+        val urlStr = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon&zoom=18&accept-language=vi&addressdetails=1"
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 7000
             readTimeout = 7000
-            setRequestProperty("User-Agent", "DTS-Android/1.6")
+            setRequestProperty("User-Agent", "DTS-Android/1.8")
             setRequestProperty("Accept", "application/json")
         }
         try {
@@ -196,17 +309,23 @@ class LocationService(private val context: Context) {
                         addr.get(k)?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
                     }
 
-                val house = getStr("house_number")
-                val road = getStr("road", "pedestrian", "footway", "street")
-                val streetLine = listOfNotNull(house, road).joinToString(" ").trim().takeIf { it.isNotEmpty() }
-                val alley = getStr("neighbourhood", "quarter", "hamlet")
-                val ward = getStr("suburb", "village", "town", "city_district")
-                val district = getStr("county", "district", "municipality")
+                val houseNumber = getStr("house_number")
+                val houseName = getStr("house_name", "building", "amenity")
+                val road = getStr("road", "pedestrian", "footway", "alley", "path", "street")
+                val streetPart = listOfNotNull(houseNumber, road).joinToString(" ").trim().takeIf { it.isNotEmpty() }
+                val alley = getStr("residential", "neighbourhood", "quarter", "hamlet")
+                val ward = getStr("suburb", "village", "town")
+                val district = getStr("city_district", "county", "district", "municipality")
                 val city = getStr("city", "state", "province")
 
-                val joined = listOfNotNull(streetLine, alley, ward, district, city)
-                    .distinct()
-                    .joinToString(", ")
+                val joined = listOfNotNull(
+                    houseName?.takeIf { streetPart == null || !streetPart.contains(it, ignoreCase = true) },
+                    streetPart,
+                    alley?.takeIf { streetPart == null || !streetPart.contains(it, ignoreCase = true) },
+                    ward,
+                    district,
+                    city
+                ).distinct().joinToString(", ")
                 if (joined.isNotBlank()) return joined
             }
             root.get("display_name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }

@@ -2,16 +2,20 @@ package com.dts.androidbox.service
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.location.Address
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import kotlin.coroutines.resume
 
 data class ResolvedAddress(
     val latitude: Double,
@@ -38,6 +42,36 @@ class LocationService(private val context: Context) {
                 best = loc
             }
         }
+
+        // Nếu không có lastKnownLocation hoặc đã cũ > 2 phút, xin vị trí mới (API 30+)
+        val isStale = best == null || (System.currentTimeMillis() - best.time) > 120_000L
+        if (isStale && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val activeProvider = when {
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) -> LocationManager.FUSED_PROVIDER
+                runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false) -> LocationManager.GPS_PROVIDER
+                runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) -> LocationManager.NETWORK_PROVIDER
+                else -> null
+            }
+            if (activeProvider != null) {
+                val fresh = withTimeoutOrNull(6000L) {
+                    suspendCancellableCoroutine<Location?> { cont ->
+                        runCatching {
+                            lm.getCurrentLocation(
+                                activeProvider,
+                                null,
+                                context.mainExecutor
+                            ) { loc ->
+                                if (cont.isActive) cont.resume(loc)
+                            }
+                        }.onFailure {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                }
+                if (fresh != null) best = fresh
+            }
+        }
+
         val loc = best ?: return@withContext null
         val text = reverseGeocode(loc.latitude, loc.longitude)
         ResolvedAddress(loc.latitude, loc.longitude, text)
@@ -61,16 +95,23 @@ class LocationService(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun reverseGeocodeSystem(lat: Double, lon: Double): String? = runCatching {
+    private suspend fun reverseGeocodeSystem(lat: Double, lon: Double): String? {
         if (!Geocoder.isPresent()) return null
         val geocoder = Geocoder(context, Locale("vi", "VN"))
-        val list = if (Build.VERSION.SDK_INT >= 33) {
-            var res: List<android.location.Address>? = null
-            geocoder.getFromLocation(lat, lon, 1) { res = it }
-            Thread.sleep(250)
-            res
+        val list: List<Address>? = if (Build.VERSION.SDK_INT >= 33) {
+            withTimeoutOrNull(4000L) {
+                suspendCancellableCoroutine { cont ->
+                    runCatching {
+                        geocoder.getFromLocation(lat, lon, 1) { res ->
+                            if (cont.isActive) cont.resume(res)
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
         } else {
-            geocoder.getFromLocation(lat, lon, 1)
+            runCatching { geocoder.getFromLocation(lat, lon, 1) }.getOrNull()
         }
         val addr = list?.firstOrNull() ?: return null
         val line = addr.getAddressLine(0)?.trim()
@@ -84,8 +125,8 @@ class LocationService(private val context: Context) {
             addr.subAdminArea,
             addr.adminArea
         ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        parts.joinToString(", ").ifBlank { null }
-    }.getOrNull()
+        return parts.joinToString(", ").ifBlank { null }
+    }
 
     private fun reverseGeocodeNominatim(lat: Double, lon: Double): String? = runCatching {
         val urlStr = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lon&accept-language=vi&addressdetails=1"
@@ -93,33 +134,37 @@ class LocationService(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = 7000
             readTimeout = 7000
-            setRequestProperty("User-Agent", "DTS-Android/1.0")
+            setRequestProperty("User-Agent", "DTS-Android/1.2")
             setRequestProperty("Accept", "application/json")
         }
-        if (conn.responseCode !in 200..299) return null
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        val root = JsonParser.parseString(body).asJsonObject
-        val addr = root.getAsJsonObject("address")
-        if (addr != null) {
-            fun getStr(vararg keys: String): String? =
-                keys.firstNotNullOfOrNull { k ->
-                    addr.get(k)?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
-                }
+        try {
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val root = JsonParser.parseString(body).asJsonObject
+            val addr = root.getAsJsonObject("address")
+            if (addr != null) {
+                fun getStr(vararg keys: String): String? =
+                    keys.firstNotNullOfOrNull { k ->
+                        addr.get(k)?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+                    }
 
-            val house = getStr("house_number")
-            val road = getStr("road", "pedestrian", "footway", "street")
-            val streetLine = listOfNotNull(house, road).joinToString(" ").trim().takeIf { it.isNotEmpty() }
-            val alley = getStr("neighbourhood", "quarter", "hamlet")
-            val ward = getStr("suburb", "village", "town", "city_district")
-            val district = getStr("county", "district", "municipality")
-            val city = getStr("city", "state", "province")
+                val house = getStr("house_number")
+                val road = getStr("road", "pedestrian", "footway", "street")
+                val streetLine = listOfNotNull(house, road).joinToString(" ").trim().takeIf { it.isNotEmpty() }
+                val alley = getStr("neighbourhood", "quarter", "hamlet")
+                val ward = getStr("suburb", "village", "town", "city_district")
+                val district = getStr("county", "district", "municipality")
+                val city = getStr("city", "state", "province")
 
-            val joined = listOfNotNull(streetLine, alley, ward, district, city)
-                .distinct()
-                .joinToString(", ")
-            if (joined.isNotBlank()) return joined
+                val joined = listOfNotNull(streetLine, alley, ward, district, city)
+                    .distinct()
+                    .joinToString(", ")
+                if (joined.isNotBlank()) return joined
+            }
+            root.get("display_name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
+        } finally {
+            conn.disconnect()
         }
-        root.get("display_name")?.takeIf { !it.isJsonNull }?.asString?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
 
     fun looksLikeCoordinates(text: String): Boolean {

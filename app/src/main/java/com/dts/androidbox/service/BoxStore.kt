@@ -42,8 +42,30 @@ class BoxStore(context: Context) {
 
     fun upsertBox(box: AndroidBox) {
         val current = _boxes.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == box.id || it.host == box.host }
-        if (idx >= 0) current[idx] = box else current.add(0, box)
+        val idx = current.indexOfFirst {
+            it.id == box.id ||
+                (!box.macAddress.isNullOrBlank() && normalizeMac(it.macAddress.orEmpty()) == normalizeMac(box.macAddress)) ||
+                (it.host == box.host && it.port == box.port &&
+                    (it.macAddress.isNullOrBlank() || box.macAddress.isNullOrBlank() ||
+                        normalizeMac(it.macAddress) == normalizeMac(box.macAddress)))
+        }
+        if (idx >= 0) {
+            val prev = current[idx]
+            current[idx] = box.copy(
+                id = prev.id,
+                nickname = if (prev.isCustomName && !box.isCustomName) prev.nickname else box.nickname,
+                isCustomName = prev.isCustomName || box.isCustomName,
+                macAddress = box.macAddress?.takeIf { it.isNotBlank() } ?: prev.macAddress,
+                latitude = box.latitude ?: prev.latitude,
+                longitude = box.longitude ?: prev.longitude,
+                locationName = box.locationName ?: prev.locationName,
+                isCompleted = box.isCompleted || prev.isCompleted,
+                completedAt = box.completedAt ?: prev.completedAt,
+                note = box.note?.takeIf { it.isNotBlank() } ?: prev.note
+            )
+        } else {
+            current.add(0, box)
+        }
         _boxes.value = current
         saveList("boxes", current)
     }
@@ -55,42 +77,58 @@ class BoxStore(context: Context) {
     }
 
     fun addInstallation(item: BoxInstallation, updatedBy: String) {
-        val updated = listOf(item) + _installations.value
+        val clean = item.copy(
+            macAddress = normalizeMac(item.macAddress),
+            address = item.address.trim(),
+            room = item.room?.trim()?.takeIf { it.isNotEmpty() },
+            email = item.email?.trim()?.takeIf { it.isNotEmpty() },
+            note = item.note?.trim()?.takeIf { it.isNotEmpty() },
+            installedAt = System.currentTimeMillis()
+        )
+        val updated = listOf(clean) + _installations.value
         _installations.value = updated
         saveList("installations", updated)
         appendHistory(
             InstallationHistoryEntry(
-                installationId = item.id,
-                actionType = item.actionType,
-                summary = "Tạo mới bản lắp đặt (${item.service.label})",
-                macAddress = item.macAddress,
-                service = item.service,
-                address = item.address,
-                room = item.room,
-                note = item.note,
+                installationId = clean.id,
+                actionType = clean.actionType,
+                summary = "Lắp đặt mới • ${clean.service.label}",
+                macAddress = clean.macAddress,
+                service = clean.service,
+                address = clean.address,
+                room = clean.room,
+                note = clean.note,
                 updatedBy = updatedBy
             )
         )
     }
 
     fun updateInstallation(item: BoxInstallation, summary: String, updatedBy: String) {
+        val clean = item.copy(
+            macAddress = normalizeMac(item.macAddress),
+            address = item.address.trim(),
+            room = item.room?.trim()?.takeIf { it.isNotEmpty() },
+            email = item.email?.trim()?.takeIf { it.isNotEmpty() },
+            note = item.note?.trim()?.takeIf { it.isNotEmpty() },
+            installedAt = System.currentTimeMillis()
+        )
         val current = _installations.value.toMutableList()
-        val idx = current.indexOfFirst { it.id == item.id }
-        if (idx >= 0) current[idx] = item else current.add(0, item)
+        val idx = current.indexOfFirst { it.id == clean.id }
+        if (idx >= 0) current[idx] = clean else current.add(0, clean)
         _installations.value = current
         saveList("installations", current)
         appendHistory(
             InstallationHistoryEntry(
-                installationId = item.id,
-                actionType = item.actionType,
+                installationId = clean.id,
+                actionType = clean.actionType,
                 summary = summary,
-                macAddress = item.macAddress,
-                oldMacAddress = item.oldMacAddress,
-                service = item.service,
-                previousService = item.previousService,
-                address = item.address,
-                room = item.room,
-                note = item.note,
+                macAddress = clean.macAddress,
+                oldMacAddress = clean.oldMacAddress,
+                service = clean.service,
+                previousService = clean.previousService,
+                address = clean.address,
+                room = clean.room,
+                note = clean.note,
                 updatedBy = updatedBy
             )
         )
@@ -118,15 +156,44 @@ class BoxStore(context: Context) {
         }
     }
 
+    /**
+     * Gộp dữ liệu từ Cloud (tương thích 100% logic mergeFromCloud bên iOS):
+     * giữ lại bản ghi mới hơn theo installedAt và hợp nhất toàn bộ nhật ký không bị mất.
+     */
+    fun mergeFromCloud(
+        remoteInstallations: List<BoxInstallation>,
+        remoteHistory: List<InstallationHistoryEntry>
+    ) {
+        val instMap = LinkedHashMap<String, BoxInstallation>()
+        for (local in _installations.value) {
+            instMap[local.id] = local
+        }
+        for (remote in remoteInstallations) {
+            val existing = instMap[remote.id]
+            if (existing == null || remote.installedAt >= existing.installedAt) {
+                instMap[remote.id] = remote
+            }
+        }
+        val mergedInst = instMap.values.sortedByDescending { it.installedAt }
+        _installations.value = mergedInst
+        saveList("installations", mergedInst)
+
+        val histMap = LinkedHashMap<String, InstallationHistoryEntry>()
+        for (h in _history.value) {
+            histMap[h.id] = h
+        }
+        for (h in remoteHistory) {
+            histMap[h.id] = h
+        }
+        val mergedHist = histMap.values.sortedByDescending { it.timestamp }
+        _history.value = mergedHist
+        saveList("history", mergedHist)
+    }
+
     fun applyRemoteTeamData(
         installations: List<BoxInstallation>,
         history: List<InstallationHistoryEntry>
-    ) {
-        _installations.value = installations.sortedByDescending { it.installedAt }
-        _history.value = history.sortedByDescending { it.timestamp }
-        saveList("installations", _installations.value)
-        saveList("history", _history.value)
-    }
+    ) = mergeFromCloud(installations, history)
 
     fun isDuplicateMac(mac: String, excludeId: String? = null): Boolean {
         val norm = normalizeMac(mac)
@@ -184,10 +251,11 @@ class BoxStore(context: Context) {
     }
 
     private fun defaultMacros(): List<ADBMacro> = listOf(
-        ADBMacro(title = "Thông tin thiết bị", command = "getprop ro.product.model; getprop ro.build.version.release"),
-        ADBMacro(title = "Địa chỉ MAC", command = "cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address"),
-        ADBMacro(title = "Đồng bộ giờ VN", command = "setprop persist.sys.timezone Asia/Ho_Chi_Minh"),
-        ADBMacro(title = "Dung lượng trống", command = "df -h /data"),
-        ADBMacro(title = "Khởi động lại Box", command = "reboot")
+        ADBMacro(title = "Model", command = "getprop ro.product.model"),
+        ADBMacro(title = "Android", command = "getprop ro.build.version.release"),
+        ADBMacro(title = "Lấy MAC", command = "cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address 2>/dev/null"),
+        ADBMacro(title = "RAM", command = "free -m"),
+        ADBMacro(title = "Mở Cài đặt", command = "am start -a android.settings.SETTINGS"),
+        ADBMacro(title = "Reboot", command = "reboot")
     )
 }

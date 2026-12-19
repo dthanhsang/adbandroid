@@ -1,5 +1,6 @@
 package com.dts.androidbox.model
 
+import com.google.gson.annotations.JsonAdapter
 import com.google.gson.annotations.SerializedName
 import java.util.UUID
 
@@ -47,12 +48,14 @@ data class AndroidBox(
     val isCustomName: Boolean = false,
     val host: String,
     val port: Int = 5555,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val lastSeen: Long = System.currentTimeMillis(),
     val macAddress: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
     val locationName: String? = null,
     val isCompleted: Boolean = false,
+    @JsonAdapter(NullableIsoDateLongAdapter::class)
     val completedAt: Long? = null,
     val note: String? = null
 ) {
@@ -82,6 +85,7 @@ data class BoxInstallation(
     val note: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val installedAt: Long = System.currentTimeMillis(),
     val photoUris: List<String>? = null
 ) {
@@ -91,6 +95,7 @@ data class BoxInstallation(
 data class InstallationHistoryEntry(
     val id: String = UUID.randomUUID().toString().uppercase(),
     val installationId: String,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val timestamp: Long = System.currentTimeMillis(),
     val actionType: InstallationActionType = InstallationActionType.NEW_INSTALL,
     val summary: String,
@@ -114,14 +119,17 @@ data class TeamMember(
     val uid: String,
     val displayName: String,
     val isOwner: Boolean = false,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val joinedAt: Long = System.currentTimeMillis(),
-    val lastActiveAt: Long = System.currentTimeMillis()
+    @JsonAdapter(NullableIsoDateLongAdapter::class)
+    val lastActiveAt: Long? = System.currentTimeMillis()
 )
 
 data class OwnedTeamInfo(
     val code: String,
     val name: String,
     val adminPin: String,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -153,6 +161,7 @@ data class ADBLogEntry(
 data class BoxBackupPayload(
     val app: String = "DTS",
     val version: Int = 4,
+    @JsonAdapter(IsoDateLongAdapter::class)
     val exportedAt: Long = System.currentTimeMillis(),
     val boxes: List<AndroidBox> = emptyList(),
     val macros: List<ADBMacro> = emptyList(),

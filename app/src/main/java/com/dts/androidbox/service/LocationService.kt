@@ -5,8 +5,11 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Looper
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -24,6 +27,18 @@ data class ResolvedAddress(
 )
 
 class LocationService(private val context: Context) {
+
+    fun isLocationEnabled(): Boolean {
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { lm.isLocationEnabled }.getOrDefault(false)
+        } else {
+            runCatching {
+                lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                    lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            }.getOrDefault(false)
+        }
+    }
 
     @SuppressLint("MissingPermission")
     suspend fun getCurrentAddress(): ResolvedAddress? = withContext(Dispatchers.IO) {
@@ -43,38 +58,71 @@ class LocationService(private val context: Context) {
             }
         }
 
-        // Nếu không có lastKnownLocation hoặc đã cũ > 2 phút, xin vị trí mới (API 30+)
+        // Nếu chưa có vị trí hoặc cache đã cũ > 2 phút -> yêu cầu lấy vị trí mới trực tiếp
         val isStale = best == null || (System.currentTimeMillis() - best.time) > 120_000L
-        if (isStale && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val activeProvider = when {
-                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) -> LocationManager.FUSED_PROVIDER
-                runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false) -> LocationManager.GPS_PROVIDER
-                runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) -> LocationManager.NETWORK_PROVIDER
-                else -> null
-            }
-            if (activeProvider != null) {
-                val fresh = withTimeoutOrNull(6000L) {
-                    suspendCancellableCoroutine<Location?> { cont ->
-                        runCatching {
-                            lm.getCurrentLocation(
-                                activeProvider,
-                                null,
-                                context.mainExecutor
-                            ) { loc ->
-                                if (cont.isActive) cont.resume(loc)
-                            }
-                        }.onFailure {
-                            if (cont.isActive) cont.resume(null)
-                        }
-                    }
-                }
-                if (fresh != null) best = fresh
-            }
+        if (isStale) {
+            val fresh = requestFreshLocation(lm)
+            if (fresh != null) best = fresh
         }
 
         val loc = best ?: return@withContext null
         val text = reverseGeocode(loc.latitude, loc.longitude)
         ResolvedAddress(loc.latitude, loc.longitude, text)
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun requestFreshLocation(lm: LocationManager): Location? {
+        val provider = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.FUSED_PROVIDER
+            runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.NETWORK_PROVIDER
+            runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false) ->
+                LocationManager.GPS_PROVIDER
+            else -> return null
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return withTimeoutOrNull(8000L) {
+                suspendCancellableCoroutine<Location?> { cont ->
+                    runCatching {
+                        lm.getCurrentLocation(
+                            provider,
+                            null,
+                            context.mainExecutor
+                        ) { loc ->
+                            if (cont.isActive) cont.resume(loc)
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+
+        // Fallback cho Android 8–10 (API 26–29)
+        return withTimeoutOrNull(8000L) {
+            suspendCancellableCoroutine<Location?> { cont ->
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        runCatching { lm.removeUpdates(this) }
+                        if (cont.isActive) cont.resume(location)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                }
+                cont.invokeOnCancellation { runCatching { lm.removeUpdates(listener) } }
+                runCatching {
+                    lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
     }
 
     /**
@@ -99,7 +147,7 @@ class LocationService(private val context: Context) {
         if (!Geocoder.isPresent()) return null
         val geocoder = Geocoder(context, Locale("vi", "VN"))
         val list: List<Address>? = if (Build.VERSION.SDK_INT >= 33) {
-            withTimeoutOrNull(4000L) {
+            withTimeoutOrNull(4500L) {
                 suspendCancellableCoroutine { cont ->
                     runCatching {
                         geocoder.getFromLocation(lat, lon, 1) { res ->
@@ -134,7 +182,7 @@ class LocationService(private val context: Context) {
             requestMethod = "GET"
             connectTimeout = 7000
             readTimeout = 7000
-            setRequestProperty("User-Agent", "DTS-Android/1.2")
+            setRequestProperty("User-Agent", "DTS-Android/1.6")
             setRequestProperty("Accept", "application/json")
         }
         try {

@@ -2312,33 +2312,66 @@ private fun UtilitiesTab(
                 Spacer(Modifier.height(8.dp))
 
                 if (airState == AirDroidFlowState.WAITING_EMAIL_VERIFY) {
-                    Button(
-                        onClick = {
-                            if (connectedHost == null) {
-                                onToast("Hãy kết nối Box trước")
-                            } else {
-                                airJob?.cancel()
-                                airJob = scope.launch {
-                                    airState = AirDroidFlowState.RUNNING
-                                    taskDone = false
-                                    val res = airAutomator.resumeAfterVerifyAndEnableRemote(
-                                        email = airEmail,
-                                        password = airPassword,
-                                        onProgress = { lbl, pct ->
-                                            taskLabel = lbl
-                                            taskProgress = pct
-                                        },
-                                        onLog = { line ->
-                                            airLogs = airLogs + line
-                                        }
-                                    )
-                                    airState = res
-                                    if (res == AirDroidFlowState.DONE) {
-                                        finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                    val triggerAirResume: () -> Unit = {
+                        if (connectedHost == null) {
+                            onToast("Hãy kết nối Box trước")
+                        } else {
+                            airJob?.cancel()
+                            airJob = scope.launch {
+                                airState = AirDroidFlowState.RUNNING
+                                taskDone = false
+                                val res = airAutomator.resumeAfterVerifyAndEnableRemote(
+                                    email = airEmail,
+                                    password = airPassword,
+                                    onProgress = { lbl, pct ->
+                                        taskLabel = lbl
+                                        taskProgress = pct
+                                    },
+                                    onLog = { line ->
+                                        airLogs = airLogs + line
                                     }
+                                )
+                                airState = res
+                                if (res == AirDroidFlowState.DONE) {
+                                    finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
                                 }
                             }
+                        }
+                    }
+
+                    AlertDialog(
+                        onDismissRequest = { /* Giữ nguyên trạng thái chờ, người dùng có thể bấm nút vàng bên dưới */ },
+                        title = { Text("Xác nhận Email AirDroid", fontWeight = FontWeight.Bold) },
+                        text = {
+                            Text(
+                                "AirDroid đang hiển thị bảng Verification Needed. Hãy mở email ($airEmail) để xác nhận thiết bị mới, sau đó bấm Tiếp tục để ứng dụng tự bấm Sign in lại và bật Remote Control."
+                            )
                         },
+                        confirmButton = {
+                            Button(
+                                onClick = triggerAirResume,
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.warning)
+                            ) {
+                                Text("Tiếp tục", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    airJob?.cancel()
+                                    airJob = null
+                                    airState = AirDroidFlowState.IDLE
+                                    taskLabel = null
+                                    airLogs = airLogs + "[STOP] Đã huỷ chờ xác nhận Email."
+                                }
+                            ) {
+                                Text("Dừng")
+                            }
+                        }
+                    )
+
+                    Button(
+                        onClick = triggerAirResume,
                         colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
                         modifier = Modifier.fillMaxWidth()
                     ) {

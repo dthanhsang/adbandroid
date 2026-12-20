@@ -16,6 +16,22 @@ enum class AirDroidFlowState {
     ERROR
 }
 
+enum class StepStatus {
+    PENDING,
+    RUNNING,
+    SUCCESS,
+    SKIPPED,
+    WARNING,
+    ERROR
+}
+
+data class AirDroidStepReport(
+    val id: String,
+    val title: String,
+    val status: StepStatus = StepStatus.PENDING,
+    val detail: String = ""
+)
+
 data class UiNodeInfo(
     val text: String,
     val contentDesc: String,
@@ -38,18 +54,15 @@ data class UiNodeInfo(
 }
 
 /**
- * Tự động hoá AirDroid (com.sand.airdroid - giao diện tiếng Anh) theo thời gian thực qua ADB + uiautomator dump.
- * Bản v2.8 — khớp chính xác toàn bộ 8 màn hình thực tế:
- * 1. "Update available" (lần mở 2+ dù đã đăng nhập hay chưa) -> luôn bấm "Cancel" trước.
- * 2. Vào tab "Me" -> "Tap to sign in" (nếu chưa ở form Sign in).
- * 3. Điền Email & Password -> CHỈ bấm nút "Sign in" màu xanh lớn BÊN DƯỚI (loại trừ tab "Sign in" trên cùng cạnh "Sign up").
- * 4. "Verification Needed" ("Got it") -> tạm dừng chờ người dùng xác nhận email & bấm Tiếp tục trong popup app DTS.
- * 5. Khi người dùng xác nhận -> bấm "Got it" (nếu còn) -> bấm lại nút "Sign in" lớn bên dưới để đăng nhập thật.
- * 6. Màn hình giới thiệu "Security & Remote Features" -> bấm "OK" (không bấm "No, thanks").
- * 7. Danh sách "Security & Remote Features" -> chọn dòng "Remote Control".
- * 8. Màn hình "Remote Control" -> bấm "Enable remote control" -> đếm ngược 10s (đọc màn hình liên tục).
- * 9. Popup "Attention" -> bấm nút xanh "Still enable" (không bấm dấu X).
- * 10. Canh popup KingRoot "Allow" theo thời gian thực (lần đầu sẽ bấm Allow, từ lần 2 không thấy thì tự bỏ qua).
+ * Tự động hoá AirDroid (com.sand.airdroid) theo thời gian thực bằng state machine "Đọc màn hình -> Thao tác -> Xác minh thành công -> Bước tiếp theo".
+ * Bản v2.10:
+ * - Chờ lần mở đầu tiên kỹ hơn (poll tối đa 22s đến khi giao diện sẵn sàng).
+ * - Đóng được cả popup "Update available" (Cancel) VÀ popup quảng cáo sau update (Sale / Buy Now -> nút X tròn bên dưới hoặc BACK, xác minh đã biến mất).
+ * - Xử lý màn hình "Permission Request" (Storage permission -> bấm Continue -> xử lý Allow hệ thống nếu hiện -> xác minh đã qua màn hình).
+ * - Nút "Sign in": chỉ bấm nút xanh lớn BÊN DƯỚI ô Password (loại trừ tab "Sign in" trên cùng cạnh "Sign up").
+ * - "Verification Needed" ("Got it") -> tạm dừng chờ người dùng xác nhận email -> bấm Tiếp tục -> đóng Got it -> bấm lại Sign in lớn bên dưới.
+ * - "Security & Remote Features" -> bấm OK -> chọn dòng Remote Control -> bấm Enable remote control -> đếm ngược 10s -> bấm "Still enable" -> canh KingRoot Allow.
+ * - Báo cáo tiến trình từng bước (AirDroidStepReport) theo thời gian thực để hiện trong popup APK.
  */
 class AirDroidAutomator(
     private val runShell: suspend (String) -> Result<String>
@@ -68,9 +81,38 @@ class AirDroidAutomator(
             "android.permission.ACCESS_COARSE_LOCATION",
             "android.permission.POST_NOTIFICATIONS"
         )
+
+        fun defaultSteps(): List<AirDroidStepReport> = listOf(
+            AirDroidStepReport("check", "1. Kiểm tra gói AirDroid"),
+            AirDroidStepReport("launch", "2. Mở app & chờ tải giao diện"),
+            AirDroidStepReport("popups", "3. Đóng Update (Cancel) & quảng cáo (X)"),
+            AirDroidStepReport("permission", "4. Cấp quyền Storage (Continue / Allow)"),
+            AirDroidStepReport("login", "5. Vào Me & bấm nút Sign in xanh dưới"),
+            AirDroidStepReport("verify", "6. Xác nhận Email & Sign in lại"),
+            AirDroidStepReport("sec_intro", "7. Security & Remote Features (OK)"),
+            AirDroidStepReport("remote_row", "8. Chọn dòng Remote Control"),
+            AirDroidStepReport("enable_wait", "9. Enable remote control & chờ 10s"),
+            AirDroidStepReport("still_kr", "10. Bấm Still enable & canh KingRoot")
+        )
     }
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val steps = defaultSteps().toMutableList()
+    private var stepListener: ((List<AirDroidStepReport>) -> Unit)? = null
+
+    private fun resetSteps() {
+        steps.clear()
+        steps.addAll(defaultSteps())
+        stepListener?.invoke(steps.toList())
+    }
+
+    private fun updateStep(id: String, status: StepStatus, detail: String = "") {
+        val idx = steps.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            steps[idx] = steps[idx].copy(status = status, detail = detail)
+            stepListener?.invoke(steps.toList())
+        }
+    }
 
     private fun logStep(pct: Int, msg: String, onLog: (String) -> Unit) {
         onLog("[${timeFmt.format(Date())}] [${pct}%] $msg")
@@ -80,7 +122,7 @@ class AirDroidAutomator(
         val texts = nodes.mapNotNull { n ->
             n.text.trim().takeIf { it.isNotEmpty() }
                 ?: n.contentDesc.trim().takeIf { it.isNotEmpty() }
-        }.distinct().take(14)
+        }.distinct().take(12)
         val pkgs = nodes.map { it.pkg }.filter { it.isNotBlank() }.distinct().take(3)
         return "pkg=${pkgs.joinToString(",")} | nodes=${nodes.size} | visible=[${texts.joinToString(" / ")}]"
     }
@@ -117,7 +159,7 @@ class AirDroidAutomator(
             xmlStart >= 0 -> xmlStart
             hierarchyStart >= 0 -> hierarchyStart
             else -> {
-                val preview = out.trim().replace("\n", " ").take(160)
+                val preview = out.trim().replace("\n", " ").take(140)
                 logStep(pct, "CẢNH BÁO dump không có XML: $preview", onLog)
                 return emptyList()
             }
@@ -177,7 +219,7 @@ class AirDroidAutomator(
 
     private suspend fun clearAndType(node: UiNodeInfo, value: String, isSecret: Boolean, pct: Int, label: String, onLog: (String) -> Unit) {
         tap(node, pct, "focus $label", onLog)
-        delay(220)
+        delay(240)
         runShell("input keyevent 123")
         delay(80)
         val delRepeat = (1..28).joinToString(" ") { "67" }
@@ -191,12 +233,9 @@ class AirDroidAutomator(
         } else {
             logStep(pct, "LỖI GÕ $label: ${typeRes.exceptionOrNull()?.message}", onLog)
         }
-        delay(220)
+        delay(240)
     }
 
-    /**
-     * Khớp chỉ theo text / contentDesc (KHÔNG bao giờ đụng resourceId để tránh dính 0_resource_name_obfuscated).
-     */
     private fun findByTexts(
         nodes: List<UiNodeInfo>,
         vararg keywords: String,
@@ -221,7 +260,13 @@ class AirDroidAutomator(
         return mainPkgs.isNotEmpty() && mainPkgs.contains("com.android.vending") && !mainPkgs.contains(PACKAGE_NAME)
     }
 
-    /** Popup "Update available" (Cancel | OK) — luôn chọn Cancel! */
+    private fun screenDimensions(nodes: List<UiNodeInfo>): Pair<Int, Int> {
+        val maxW = nodes.maxOfOrNull { it.right } ?: 1280
+        val maxH = nodes.maxOfOrNull { it.bottom } ?: 720
+        return Pair(maxW.coerceAtLeast(320), maxH.coerceAtLeast(240))
+    }
+
+    /** Popup "Update available" (Cancel | OK) — luôn chọn Cancel */
     private fun findUpdateCancelButton(nodes: List<UiNodeInfo>): UiNodeInfo? {
         val blob = nodes.joinToString(" ") { it.labelLower }
         val isUpdatePopup = blob.contains("update available") ||
@@ -230,6 +275,71 @@ class AirDroidAutomator(
             blob.contains("update now")
         if (!isUpdatePopup) return null
         return findByTexts(nodes, "Cancel", "Later", "Not now", "Skip", "No thanks")
+    }
+
+    /**
+     * Phát hiện popup quảng cáo khuyến mãi sau bảng Update (vd: Christmas & New Year Sale, UP TO 50% OFF, Buy Now, Ends on...).
+     * Lưu ý: TUYỆT ĐỐI KHÔNG bấm "Buy Now"!
+     */
+    private fun isPromoAdPopup(nodes: List<UiNodeInfo>): Boolean {
+        val airNodes = nodes.filter { it.pkg == PACKAGE_NAME }
+        if (airNodes.isEmpty()) return false
+        val blob = airNodes.joinToString(" ") { it.labelLower }
+        val idBlob = airNodes.joinToString(" ") { it.resourceId.lowercase() }
+        val hasAdText = listOf("buy now", "% off", "sale", "ends on", "discount", "promotion", "upgrade now", "special offer")
+            .any { blob.contains(it) }
+        val hasAdId = listOf("iv_close", "btn_close", "img_close", "dialog_close", "promo", "banner", "ad_close", "close_btn")
+            .any { idBlob.contains(it) }
+        // Hoặc popup overlay có rất ít node text đè lên màn hình chính (Transfer/Tools/Me không thấy rõ, hoặc chỉ có 1 ảnh + nút X nhỏ)
+        val hasOverlayClose = hasAdId && airNodes.size <= 35
+        return hasAdText || hasOverlayClose
+    }
+
+    private fun findPromoAdCloseButton(nodes: List<UiNodeInfo>): UiNodeInfo? {
+        val airNodes = nodes.filter { it.pkg == PACKAGE_NAME }
+        if (airNodes.isEmpty()) return null
+        val (sw, sh) = screenDimensions(nodes)
+
+        // 1. Khớp theo text/contentDesc nút đóng
+        findByTexts(airNodes, "×", "X", "Close", "Dismiss", "Skip")?.let {
+            if (!it.labelLower.contains("buy")) return it
+        }
+
+        // 2. Khớp theo resourceId chứa close / dismiss / cancel
+        val byId = airNodes.firstOrNull { n ->
+            val id = n.resourceId.lowercase()
+            (id.contains("close") || id.contains("dismiss") || id.contains("iv_cancel")) &&
+                n.width in 16..(sw / 3) &&
+                n.height in 16..(sh / 3)
+        }
+        if (byId != null) return byId
+
+        // 3. Khớp hình học nút X tròn nhỏ nằm ở giữa phía dưới banner quảng cáo (như ảnh Sale 50% OFF)
+        return airNodes
+            .filter { n ->
+                val isIcon = n.className.contains("Image", ignoreCase = true) ||
+                    n.className.contains("Button", ignoreCase = true) ||
+                    n.clickable
+                val isSmallSquare = n.width in 24..140 && n.height in 24..140 &&
+                    kotlin.math.abs(n.width - n.height) <= 30
+                val isCenteredX = kotlin.math.abs(n.centerX - sw / 2) <= sw * 0.18
+                val isLowerHalf = n.centerY in (sh * 0.50).toInt()..(sh * 0.90).toInt()
+                isIcon && isSmallSquare && isCenteredX && isLowerHalf
+            }
+            .minByOrNull { kotlin.math.abs(it.centerX - sw / 2) + kotlin.math.abs(it.centerY - (sh * 0.68).toInt()) }
+    }
+
+    /** Màn hình "Permission Request" yêu cầu quyền Storage (có nút "Continue" và "Skip") */
+    private fun isStoragePermissionScreen(nodes: List<UiNodeInfo>): Boolean {
+        val blob = nodes.joinToString(" ") { it.labelLower }
+        return (blob.contains("permission request") && blob.contains("storage")) ||
+            blob.contains("please enable storage permission") ||
+            blob.contains("save and manage files")
+    }
+
+    private fun findStorageContinueButton(nodes: List<UiNodeInfo>): UiNodeInfo? {
+        if (!isStoragePermissionScreen(nodes)) return null
+        return findByTexts(nodes, "Continue", "Grant", "Allow", requiredPkg = PACKAGE_NAME)
     }
 
     /** Popup "Verification Needed" / "Got it" */
@@ -256,7 +366,7 @@ class AirDroidAutomator(
     }
 
     /**
-     * Nút submit "Sign in" MÀU XANH LỚN ở DƯỚI form (không bao giờ chọn tab "Sign in" trên cùng cạnh "Sign up").
+     * Chỉ chọn nút submit "Sign in" MÀU XANH LỚN ở DƯỚI form (loại trừ tab "Sign in" trên cùng cạnh "Sign up").
      */
     private fun findLoginSubmitButton(nodes: List<UiNodeInfo>, editTexts: List<UiNodeInfo>): UiNodeInfo? {
         val candidates = nodes.filter {
@@ -274,7 +384,6 @@ class AirDroidAutomator(
             it.pkg == PACKAGE_NAME && it.text.trim().equals("Sign up", ignoreCase = true)
         }?.centerY
 
-        // 1. Ưu tiên tuyệt đối: nút nằm DƯỚI ô Password / EditText
         val belowInputs = if (lowestInputBottom != null) {
             candidates.filter { it.top >= lowestInputBottom - 10 }
         } else {
@@ -284,7 +393,6 @@ class AirDroidAutomator(
             return belowInputs.maxByOrNull { it.width * 10L + it.centerY }
         }
 
-        // 2. Dự phòng: loại trừ tab "Sign in" ngang hàng với tab "Sign up"
         val notTopTab = if (signUpTabY != null) {
             candidates.filter { kotlin.math.abs(it.centerY - signUpTabY) > 40 }
         } else {
@@ -294,11 +402,9 @@ class AirDroidAutomator(
             return notTopTab.maxByOrNull { it.width * 10L + it.centerY }
         }
 
-        // 3. Cuối cùng: chọn nút rộng nhất / nằm thấp nhất
         return candidates.maxByOrNull { it.width * 10L + it.centerY }
     }
 
-    /** Màn hình giới thiệu "Security & Remote Features" có nút xanh OK và "No, thanks" */
     private fun findSecurityIntroOk(nodes: List<UiNodeInfo>): UiNodeInfo? {
         val blob = nodes.joinToString(" ") { it.labelLower }
         val isIntro = blob.contains("security & remote features") &&
@@ -307,25 +413,21 @@ class AirDroidAutomator(
         return findByTexts(nodes, "OK", requiredPkg = PACKAGE_NAME)
     }
 
-    /** Màn hình danh sách "Security & Remote Features" có dòng "Remote Control" */
     private fun findRemoteControlRow(nodes: List<UiNodeInfo>): UiNodeInfo? {
         val blob = nodes.joinToString(" ") { it.labelLower }
         if (!blob.contains("remote control")) return null
-        // Tránh nhầm với màn hình chi tiết đã có nút "Enable remote control"
         if (blob.contains("enable remote control")) return null
         return nodes.firstOrNull {
             it.pkg == PACKAGE_NAME && it.text.trim().equals("Remote Control", ignoreCase = true)
         } ?: findByTexts(nodes, "Remote Control", requiredPkg = PACKAGE_NAME)
     }
 
-    /** Nút xanh "Enable remote control" trên màn hình Remote Control */
     private fun findEnableRemoteButton(nodes: List<UiNodeInfo>): UiNodeInfo? {
         return nodes.firstOrNull {
             it.pkg == PACKAGE_NAME && it.labelLower.contains("enable remote control")
         }
     }
 
-    /** Nút xanh "Still enable" trên popup "Attention" (không bao giờ bấm nút X đóng!) */
     private fun findStillEnableButton(nodes: List<UiNodeInfo>): UiNodeInfo? {
         return nodes.firstOrNull {
             it.pkg == PACKAGE_NAME &&
@@ -355,9 +457,7 @@ class AirDroidAutomator(
     }
 
     private fun findSystemPermissionAllow(nodes: List<UiNodeInfo>): UiNodeInfo? {
-        // Không bao giờ bấm OK trên popup Update available!
         if (findUpdateCancelButton(nodes) != null) return null
-        // Không bấm lung tung trên popup Verification Needed!
         if (isEmailVerificationScreen(nodes)) return null
         val sysPkgs = setOf(
             "com.android.packageinstaller",
@@ -383,108 +483,229 @@ class AirDroidAutomator(
         return nodes
     }
 
-    private suspend fun dismissUpdatePopupIfPresent(
+    /**
+     * Xử lý lặp lại cho đến khi sạch popup Update (Cancel), Quảng cáo (X / BACK) và màn hình Permission Request (Storage -> Continue / Allow).
+     * Xác minh màn hình thực sự thay đổi sau mỗi thao tác!
+     */
+    private suspend fun clearBlockingPopupsAndStorage(
         initialNodes: List<UiNodeInfo>,
         pct: Int,
         onLog: (String) -> Unit
-    ): List<UiNodeInfo> {
+    ): Pair<List<UiNodeInfo>, String> {
         var nodes = initialNodes
-        repeat(2) {
-            val cancelBtn = findUpdateCancelButton(nodes) ?: return nodes
-            tap(cancelBtn, pct, "Bỏ qua popup Update available (Cancel)", onLog)
-            delay(1200)
-            nodes = ensureAirDroidInForeground(pct, onLog)
+        var updateCancelled = 0
+        var adClosed = 0
+        var storageHandled = 0
+        var sysAllowed = 0
+
+        for (round in 1..10) {
+            // 1. Update available -> bấm Cancel & xác minh đã tắt
+            val cancelBtn = findUpdateCancelButton(nodes)
+            if (cancelBtn != null) {
+                tap(cancelBtn, pct, "Update available -> Cancel", onLog)
+                updateCancelled++
+                delay(1200)
+                nodes = ensureAirDroidInForeground(pct, onLog)
+                continue
+            }
+
+            // 2. Popup quảng cáo sau update (Sale / Buy Now) -> bấm X tròn bên dưới, nếu vẫn còn thì gửi BACK
+            if (isPromoAdPopup(nodes)) {
+                val closeBtn = findPromoAdCloseButton(nodes)
+                if (closeBtn != null) {
+                    tap(closeBtn, pct, "Đóng quảng cáo (nút X)", onLog)
+                } else {
+                    logStep(pct, "Phát hiện quảng cáo không có text nút X -> gửi phím BACK (4) để đóng!", onLog)
+                    runShell("input keyevent 4")
+                }
+                delay(1300)
+                var after = ensureAirDroidInForeground(pct, onLog)
+                if (isPromoAdPopup(after)) {
+                    logStep(pct, "Quảng cáo vẫn còn sau lần 1 -> gửi phím BACK (4) xác minh đóng!", onLog)
+                    runShell("input keyevent 4")
+                    delay(1200)
+                    after = ensureAirDroidInForeground(pct, onLog)
+                }
+                if (!isPromoAdPopup(after)) {
+                    adClosed++
+                    logStep(pct, "OK: Đã xác minh đóng popup quảng cáo thành công.", onLog)
+                }
+                nodes = after
+                continue
+            }
+
+            // 3. Màn hình Permission Request (Storage) -> bấm Continue & xác minh đã qua
+            val storageContinue = findStorageContinueButton(nodes)
+            if (storageContinue != null) {
+                tap(storageContinue, pct, "Permission Request (Storage) -> Continue", onLog)
+                storageHandled++
+                delay(1500)
+                var after = ensureAirDroidInForeground(pct, onLog)
+                // Bấm Allow nếu popup quyền hệ thống bật ra ngay sau Continue
+                val sysAllow = findSystemPermissionAllow(after)
+                if (sysAllow != null) {
+                    tap(sysAllow, pct, "System Allow (Storage)", onLog)
+                    sysAllowed++
+                    delay(1300)
+                    after = ensureAirDroidInForeground(pct, onLog)
+                }
+                if (!isStoragePermissionScreen(after)) {
+                    logStep(pct, "OK: Đã xác minh vượt qua màn hình Permission Request (Storage).", onLog)
+                }
+                nodes = after
+                continue
+            }
+
+            // 4. Popup quyền hệ thống lẻ
+            val sysAllow = findSystemPermissionAllow(nodes)
+            if (sysAllow != null) {
+                tap(sysAllow, pct, "System Allow", onLog)
+                sysAllowed++
+                delay(1200)
+                nodes = ensureAirDroidInForeground(pct, onLog)
+                continue
+            }
+
+            // 5. KingRoot sớm
+            val kr = findKingRootAllow(nodes)
+            if (kr != null) {
+                tap(kr, pct, "KingRoot Allow sớm", onLog)
+                delay(1200)
+                nodes = ensureAirDroidInForeground(pct, onLog)
+                continue
+            }
+
+            break
         }
-        return nodes
+
+        val popupParts = mutableListOf<String>()
+        if (updateCancelled > 0) popupParts.add("Cancel Update ($updateCancelled)")
+        if (adClosed > 0) popupParts.add("Đóng quảng cáo ($adClosed)")
+        if (sysAllowed > 0) popupParts.add("System Allow ($sysAllowed)")
+        val popupSummary = if (popupParts.isEmpty()) "Không có popup Update/quảng cáo" else popupParts.joinToString(", ")
+
+        updateStep("popups", StepStatus.SUCCESS, popupSummary)
+        if (storageHandled > 0) {
+            updateStep("permission", StepStatus.SUCCESS, "Đã bấm Continue & xử lý quyền Storage")
+        } else if (sysAllowed > 0) {
+            updateStep("permission", StepStatus.SUCCESS, "Đã bấm Allow quyền hệ thống ($sysAllowed)")
+        } else {
+            updateStep("permission", StepStatus.SKIPPED, "Không hiện màn hình xin quyền Storage")
+        }
+
+        return Pair(nodes, popupSummary)
     }
 
     suspend fun startLogin(
         email: String,
         password: String,
         onProgress: (label: String, progress: Float) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        onStepUpdate: ((List<AirDroidStepReport>) -> Unit)? = null
     ): AirDroidFlowState {
+        stepListener = onStepUpdate
+        resetSteps()
+
         if (email.isBlank() || password.isBlank()) {
+            updateStep("check", StepStatus.ERROR, "Thiếu Email hoặc Mật khẩu")
             onProgress("Lỗi: thiếu Email hoặc Mật khẩu", 0f)
             logStep(0, "LỖI: Email hoặc Mật khẩu đang trống.", onLog)
             return AirDroidFlowState.ERROR
         }
 
         // Bước 1: Kiểm tra gói AirDroid
-        onProgress("Bước 1/6: Kiểm tra gói $PACKAGE_NAME…", 0.05f)
+        updateStep("check", StepStatus.RUNNING, "Đang kiểm tra pm path $PACKAGE_NAME…")
+        onProgress("Bước 1: Kiểm tra gói $PACKAGE_NAME…", 0.05f)
         val pkgCheck = runShell("pm path $PACKAGE_NAME").getOrDefault("").trim()
         if (pkgCheck.isBlank()) {
+            updateStep("check", StepStatus.ERROR, "Chưa cài $PACKAGE_NAME trên Box")
             onProgress("Lỗi: Chưa cài $PACKAGE_NAME trên Box", 0.05f)
             logStep(5, "LỖI: Không tìm thấy gói $PACKAGE_NAME trên Box.", onLog)
             return AirDroidFlowState.ERROR
         }
+        updateStep("check", StepStatus.SUCCESS, "Đã thấy $PACKAGE_NAME")
         logStep(5, "OK: Đã tìm thấy $PACKAGE_NAME ($pkgCheck)", onLog)
 
-        // Bước 2: Mở AirDroid & chờ splash tải xong (tối đa 15s)
-        onProgress("Bước 2/6: Đang mở AirDroid…", 0.12f)
+        // Cấp trước quyền chuẩn bằng pm grant để giảm bớt popup Storage nếu Android cho phép
+        var preGranted = 0
+        for (perm in STANDARD_PERMISSIONS) {
+            val r = runShell("pm grant $PACKAGE_NAME $perm 2>&1")
+            if (r.isSuccess && r.getOrDefault("").isBlank()) preGranted++
+        }
+        logStep(8, "Đã pm grant trước: OK $preGranted/${STANDARD_PERMISSIONS.size} quyền chuẩn.", onLog)
+
+        // Bước 2: Mở AirDroid & chờ kỹ lần mở đầu tiên (tối đa ~22s)
+        updateStep("launch", StepStatus.RUNNING, "Đang mở AirDroid và chờ tải giao diện…")
+        onProgress("Bước 2: Đang mở AirDroid…", 0.12f)
         val launchRes = runShell("monkey -p $PACKAGE_NAME -c android.intent.category.LAUNCHER 1 2>&1")
         if (launchRes.isFailure) {
+            updateStep("launch", StepStatus.ERROR, "Lỗi mở app AirDroid")
             onProgress("Lỗi mở app AirDroid", 0.12f)
             logStep(12, "LỖI mở $PACKAGE_NAME: ${launchRes.exceptionOrNull()?.message}", onLog)
             return AirDroidFlowState.ERROR
         }
-        logStep(12, "OK: Đã mở AirDroid — đang chờ giao diện tải…", onLog)
+        logStep(12, "OK: Đã mở AirDroid — chờ tải lần đầu (tối đa ~22s)…", onLog)
 
         var nodes = emptyList<UiNodeInfo>()
-        for (attempt in 1..8) {
-            delay(1700)
+        var loadedInSec = 0
+        for (attempt in 1..11) {
+            delay(2000)
+            loadedInSec = attempt * 2
             val pctWait = 12 + attempt
-            onProgress("Bước 2/6: Chờ giao diện AirDroid ($attempt/8)…", pctWait / 100f)
+            onProgress("Bước 2: Chờ giao diện AirDroid ($loadedInSec/22s)…", pctWait / 100f)
             nodes = dumpUiNodes(pctWait, onLog)
             if (isPlayStore(nodes)) {
                 nodes = ensureAirDroidInForeground(pctWait, onLog)
                 continue
             }
-            if (hasVisibleContent(nodes)) {
-                logStep(pctWait, "OK: Giao diện sẵn sàng sau ~${attempt * 2}s.", onLog)
+            if (hasVisibleContent(nodes) || isPromoAdPopup(nodes)) {
+                logStep(pctWait, "OK: Đã đọc được màn hình sau ~${loadedInSec}s.", onLog)
                 break
             }
         }
+        if (hasVisibleContent(nodes) || isPromoAdPopup(nodes)) {
+            updateStep("launch", StepStatus.SUCCESS, "Đã tải giao diện sau ~${loadedInSec}s")
+        } else {
+            updateStep("launch", StepStatus.WARNING, "Màn hình ít phần tử sau 22s")
+        }
 
-        // Bỏ qua ngay popup Update available (nếu mở từ lần 2+)
-        nodes = dismissUpdatePopupIfPresent(nodes, 21, onLog)
-        logStep(22, "Trạng thái màn hình: ${summarizeVisibleScreen(nodes)}", onLog)
+        // Bước 3 & 4: Đóng Update (Cancel), Quảng cáo (X / BACK) & cấp quyền Storage (Continue / Allow)
+        updateStep("popups", StepStatus.RUNNING, "Đang quét Update / quảng cáo…")
+        updateStep("permission", StepStatus.RUNNING, "Đang kiểm tra quyền Storage…")
+        onProgress("Bước 3-4: Xử lý popup & quyền Storage…", 0.25f)
+        val cleared = clearBlockingPopupsAndStorage(nodes, 26, onLog)
+        nodes = cleared.first
+        logStep(28, "Màn hình sau khi dọn popup: ${summarizeVisibleScreen(nodes)}", onLog)
 
-        // Xử lý nếu đang đứng ở Verification Needed
+        // Kiểm tra nếu đang đứng sẵn ở Verification Needed
         if (isEmailVerificationScreen(nodes)) {
-            onProgress("Tạm dừng: chờ xác nhận Email (50%)", 0.50f)
-            logStep(50, "TẠM DỪNG: Đang hiện bảng Verification Needed — hãy xác nhận email rồi bấm Tiếp tục.", onLog)
+            updateStep("login", StepStatus.SUCCESS, "Đã gửi đăng nhập trước đó")
+            updateStep("verify", StepStatus.RUNNING, "Đang chờ bạn xác nhận Email…")
+            onProgress("Tạm dừng: chờ xác nhận Email", 0.52f)
             return AirDroidFlowState.WAITING_EMAIL_VERIFY
         }
 
-        // Nếu vừa mở app đã hiện thẳng Security & Remote Features -> chuyển thẳng qua luồng bật Remote
+        // Kiểm tra nếu đã đăng nhập sẵn (đang ở màn Security / Remote Control)
         if (findSecurityIntroOk(nodes) != null || findRemoteControlRow(nodes) != null || findEnableRemoteButton(nodes) != null || findStillEnableButton(nodes) != null) {
-            logStep(25, "Đã ở màn hình Remote/Security (đã đăng nhập sẵn).", onLog)
+            updateStep("login", StepStatus.SKIPPED, "Đã đăng nhập sẵn")
+            updateStep("verify", StepStatus.SKIPPED, "Không cần xác nhận Email")
             return enablePermissionsAndRemote(onProgress, onLog)
         }
 
-        // Xử lý KingRoot sớm nếu có
-        findKingRootAllow(nodes)?.let {
-            tap(it, 24, "KingRoot Allow sớm", onLog)
-            delay(1000)
-            nodes = ensureAirDroidInForeground(24, onLog)
-        }
-
+        // Bước 5: Vào form đăng nhập (Me -> Tap to sign in hoặc trực tiếp) & xác minh đã mở form
+        updateStep("login", StepStatus.RUNNING, "Đang mở form Sign in…")
         var editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
 
-        // Nếu chưa ở form đăng nhập -> thử vào "Me" -> "Tap to sign in" (hoặc nút "Sign in" đầu vào)
         if (editTexts.isEmpty()) {
-            // Bỏ qua popup Update thêm lần nữa trước khi bấm Me
-            nodes = dismissUpdatePopupIfPresent(nodes, 25, onLog)
-
             val meTab = findByTexts(nodes, "Me", requiredPkg = PACKAGE_NAME)
             if (meTab != null) {
-                onProgress("Bước 3/6: Bấm tab Me…", 0.27f)
-                tap(meTab, 27, "Mở tab Me", onLog)
-                delay(1600)
-                nodes = ensureAirDroidInForeground(27, onLog)
-                nodes = dismissUpdatePopupIfPresent(nodes, 27, onLog)
-                logStep(27, "Trong tab Me: ${summarizeVisibleScreen(nodes)}", onLog)
+                onProgress("Bước 5: Bấm tab Me…", 0.30f)
+                tap(meTab, 30, "Mở tab Me", onLog)
+                delay(1800)
+                nodes = ensureAirDroidInForeground(30, onLog)
+                // Dọn tiếp popup quảng cáo / Storage nếu mới bật lên sau khi bấm Me
+                nodes = clearBlockingPopupsAndStorage(nodes, 31, onLog).first
+                logStep(31, "Trong tab Me: ${summarizeVisibleScreen(nodes)}", onLog)
 
                 val tapToSignIn = findByTexts(
                     nodes,
@@ -492,14 +713,19 @@ class AirDroidAutomator(
                     requiredPkg = PACKAGE_NAME
                 )
                 if (tapToSignIn != null) {
-                    onProgress("Bước 3/6: Bấm Tap to sign in…", 0.30f)
-                    tap(tapToSignIn, 30, "Tap to sign in (trong Me)", onLog)
-                    delay(2000)
-                    nodes = ensureAirDroidInForeground(30, onLog)
-                    logStep(30, "Sau Tap to sign in: ${summarizeVisibleScreen(nodes)}", onLog)
-                    editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
+                    onProgress("Bước 5: Bấm Tap to sign in…", 0.34f)
+                    tap(tapToSignIn, 34, "Tap to sign in (trong Me)", onLog)
+                    // Chờ kỹ form tải xong ở lần mở đầu
+                    for (w in 1..4) {
+                        delay(1500)
+                        nodes = ensureAirDroidInForeground(34, onLog)
+                        nodes = clearBlockingPopupsAndStorage(nodes, 35, onLog).first
+                        editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
+                        if (editTexts.isNotEmpty()) break
+                    }
+                    logStep(36, "Sau Tap to sign in: ${summarizeVisibleScreen(nodes)}", onLog)
                 } else {
-                    logStep(30, "Trong tab Me không thấy 'Tap to sign in' (có thể đã đăng nhập sẵn).", onLog)
+                    logStep(34, "Trong tab Me không thấy 'Tap to sign in' (có thể đã đăng nhập sẵn).", onLog)
                 }
             } else {
                 val entrySignIn = findByTexts(
@@ -508,16 +734,19 @@ class AirDroidAutomator(
                     requiredPkg = PACKAGE_NAME
                 )
                 if (entrySignIn != null) {
-                    onProgress("Bước 3/6: Mở form Sign in…", 0.28f)
-                    tap(entrySignIn, 28, "Mở form đăng nhập đầu vào", onLog)
-                    delay(2000)
-                    nodes = ensureAirDroidInForeground(28, onLog)
-                    editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
+                    onProgress("Bước 5: Mở form Sign in…", 0.32f)
+                    tap(entrySignIn, 32, "Mở form đăng nhập", onLog)
+                    for (w in 1..4) {
+                        delay(1500)
+                        nodes = ensureAirDroidInForeground(33, onLog)
+                        nodes = clearBlockingPopupsAndStorage(nodes, 34, onLog).first
+                        editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
+                        if (editTexts.isNotEmpty()) break
+                    }
                 }
             }
         }
 
-        // Bước 3: Điền Email & Password -> bấm nút Sign in XANH LỚN ở DƯỚI
         if (editTexts.isNotEmpty()) {
             val emailField = editTexts.firstOrNull {
                 !it.password && (it.labelLower.contains("email") || it.labelLower.contains("account") || it.labelLower.contains("user") ||
@@ -528,141 +757,120 @@ class AirDroidAutomator(
                 it.password || it.labelLower.contains("password") || it.resourceId.lowercase().contains("password")
             } ?: editTexts.getOrNull(1)
 
-            onProgress("Bước 3/6: Đang điền Email…", 0.36f)
-            clearAndType(emailField, email.trim(), isSecret = false, pct = 36, label = "Email", onLog = onLog)
+            updateStep("login", StepStatus.RUNNING, "Đang điền Email & Mật khẩu…")
+            onProgress("Bước 5: Đang điền Email…", 0.38f)
+            clearAndType(emailField, email.trim(), isSecret = false, pct = 38, label = "Email", onLog = onLog)
 
             if (passField != null) {
-                onProgress("Bước 3/6: Đang điền Mật khẩu…", 0.44f)
+                onProgress("Bước 5: Đang điền Mật khẩu…", 0.44f)
                 clearAndType(passField, password, isSecret = true, pct = 44, label = "Password", onLog = onLog)
-            } else {
-                logStep(44, "CẢNH BÁO: Chỉ thấy ${editTexts.size} EditText, không tìm thấy ô Password.", onLog)
             }
 
             // Ẩn bàn phím để nhìn rõ nút xanh Sign in bên dưới
             runShell("input keyevent 111")
-            delay(600)
+            delay(700)
             nodes = ensureAirDroidInForeground(48, onLog)
             editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
 
             val submitBtn = findLoginSubmitButton(nodes, editTexts)
-            onProgress("Bước 3/6: Bấm nút Sign in xanh lớn bên dưới…", 0.50f)
+            onProgress("Bước 5: Bấm nút Sign in xanh lớn bên dưới…", 0.50f)
             if (submitBtn != null) {
                 tap(submitBtn, 50, "Submit Sign in (nút xanh lớn bên dưới)", onLog)
+                updateStep("login", StepStatus.SUCCESS, "Đã điền & bấm Sign in dưới @(${submitBtn.centerX},${submitBtn.centerY})")
             } else {
-                logStep(50, "Không thấy nút Sign in xanh lớn -> gửi phím Enter (66). ${summarizeVisibleScreen(nodes)}", onLog)
                 runShell("input keyevent 66")
+                updateStep("login", StepStatus.WARNING, "Không thấy nút Sign in xanh -> gửi phím Enter")
+                logStep(50, "Không thấy nút Sign in xanh -> gửi Enter (66). ${summarizeVisibleScreen(nodes)}", onLog)
             }
 
-            // Chờ & kiểm tra phản hồi sau Login (tối đa ~6s)
-            for (i in 1..3) {
+            // Chờ & xác minh phản hồi sau Login (tối đa ~9s)
+            for (i in 1..5) {
                 delay(1800)
-                nodes = ensureAirDroidInForeground(51 + i, onLog)
+                nodes = ensureAirDroidInForeground(50 + i, onLog)
                 if (isEmailVerificationScreen(nodes)) {
-                    logStep(52, "TẠM DỪNG: Phát hiện bảng Verification Needed — chờ người dùng xác nhận email!", onLog)
+                    updateStep("verify", StepStatus.RUNNING, "Hiện bảng Verification Needed — chờ bạn xác nhận Email")
+                    logStep(52, "TẠM DỪNG: Phát hiện Verification Needed — chờ người dùng xác nhận email!", onLog)
                     onProgress("Tạm dừng: hãy xác nhận Email rồi bấm Tiếp tục", 0.52f)
                     return AirDroidFlowState.WAITING_EMAIL_VERIFY
                 }
-                if (findSecurityIntroOk(nodes) != null || findRemoteControlRow(nodes) != null) {
+                if (findSecurityIntroOk(nodes) != null || findRemoteControlRow(nodes) != null || isStoragePermissionScreen(nodes)) {
+                    updateStep("verify", StepStatus.SKIPPED, "Không yêu cầu xác nhận Email")
                     break
                 }
             }
-            logStep(54, "Sau Submit Sign in: ${summarizeVisibleScreen(nodes)}", onLog)
+            logStep(55, "Sau Submit Sign in: ${summarizeVisibleScreen(nodes)}", onLog)
         } else {
-            logStep(44, "Không thấy form EditText (có thể đã đăng nhập sẵn).", onLog)
+            updateStep("login", StepStatus.SKIPPED, "Không thấy form EditText (đã đăng nhập sẵn)")
+            updateStep("verify", StepStatus.SKIPPED, "Không cần xác nhận Email")
         }
 
         if (isEmailVerificationScreen(nodes)) {
+            updateStep("verify", StepStatus.RUNNING, "Hiện bảng Verification Needed — chờ bạn xác nhận Email")
             onProgress("Tạm dừng: hãy xác nhận Email rồi bấm Tiếp tục", 0.52f)
-            logStep(52, "TẠM DỪNG: AirDroid yêu cầu xác nhận Email. Xác nhận xong hãy bấm Tiếp tục trong app DTS.", onLog)
             return AirDroidFlowState.WAITING_EMAIL_VERIFY
         }
 
         return enablePermissionsAndRemote(onProgress, onLog)
     }
 
-    /**
-     * Người dùng đã xác nhận email & bấm "Tiếp tục":
-     * 1. Bấm "Got it" nếu bảng Verification Needed còn hiện.
-     * 2. Bấm lại nút xanh "Sign in" LỚN BÊN DƯỚI để đăng nhập lại!
-     * 3. Chuyển thẳng sang luồng Remote Control thực tế.
-     */
     suspend fun resumeAfterVerifyAndEnableRemote(
         email: String,
         password: String,
         onProgress: (label: String, progress: Float) -> Unit,
-        onLog: (String) -> Unit
+        onLog: (String) -> Unit,
+        onStepUpdate: ((List<AirDroidStepReport>) -> Unit)? = null
     ): AirDroidFlowState {
-        onProgress("Bước 4/6: Đang đăng nhập lại sau xác nhận Email…", 0.55f)
+        if (onStepUpdate != null) stepListener = onStepUpdate
+        updateStep("verify", StepStatus.RUNNING, "Đang đóng Got it & bấm lại Sign in…")
+        onProgress("Bước 6: Đăng nhập lại sau xác nhận Email…", 0.55f)
         logStep(55, "Người dùng đã xác nhận Email — bắt đầu đăng nhập lại…", onLog)
 
         var nodes = ensureAirDroidInForeground(55, onLog)
-        nodes = dismissUpdatePopupIfPresent(nodes, 55, onLog)
+        nodes = clearBlockingPopupsAndStorage(nodes, 55, onLog).first
 
-        // Nếu bảng Verification Needed vẫn mở -> bấm Got it để quay lại form Sign in
-        findVerificationGotIt(nodes)?.let { gotIt ->
-            tap(gotIt, 56, "Đóng bảng Verification Needed (Got it)", onLog)
-            delay(1200)
+        val gotIt = findVerificationGotIt(nodes)
+        if (gotIt != null) {
+            tap(gotIt, 56, "Đóng Verification Needed (Got it)", onLog)
+            delay(1300)
             nodes = ensureAirDroidInForeground(56, onLog)
         }
 
         var editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
-
-        // Nếu form bị trống/reset thì điền lại Email & Password
         val emailEmpty = editTexts.isNotEmpty() && editTexts.first().text.isBlank()
         if (editTexts.isNotEmpty() && emailEmpty && email.isNotBlank() && password.isNotBlank()) {
-            logStep(57, "Ô Email bị trống sau khi xác nhận -> điền lại Email/Password.", onLog)
             val passField = editTexts.firstOrNull { it.password } ?: editTexts.getOrNull(1)
             clearAndType(editTexts.first(), email.trim(), isSecret = false, pct = 57, label = "Email", onLog = onLog)
             if (passField != null) {
                 clearAndType(passField, password, isSecret = true, pct = 58, label = "Password", onLog = onLog)
             }
             runShell("input keyevent 111")
-            delay(500)
+            delay(600)
             nodes = ensureAirDroidInForeground(58, onLog)
             editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
         }
 
-        // Bấm nút xanh "Sign in" lớn bên dưới LẦN NỮA để đăng nhập
         val submitAgain = findLoginSubmitButton(nodes, editTexts)
         if (submitAgain != null) {
-            onProgress("Bước 4/6: Bấm lại nút Sign in xanh lớn…", 0.59f)
             tap(submitAgain, 59, "Sign in lại sau xác nhận Email (nút xanh lớn)", onLog)
-            delay(2800)
+            delay(3000)
             nodes = ensureAirDroidInForeground(60, onLog)
-            logStep(60, "Sau khi Sign in lại: ${summarizeVisibleScreen(nodes)}", onLog)
-        } else {
-            logStep(59, "Không thấy lại nút Sign in (có thể đã vào trang trong) — ${summarizeVisibleScreen(nodes)}", onLog)
+            logStep(60, "Sau Sign in lại: ${summarizeVisibleScreen(nodes)}", onLog)
         }
 
         if (isEmailVerificationScreen(nodes)) {
-            onProgress("Vẫn còn yêu cầu xác nhận Email — kiểm tra lại hộp thư", 0.55f)
-            logStep(55, "CẢNH BÁO: AirDroid vẫn hiện Verification Needed. Hãy bấm link xác nhận trong email rồi thử Tiếp tục lại.", onLog)
+            updateStep("verify", StepStatus.WARNING, "Vẫn còn bảng Verification Needed — hãy xác nhận trong email")
+            onProgress("Vẫn còn yêu cầu xác nhận Email", 0.55f)
             return AirDroidFlowState.WAITING_EMAIL_VERIFY
         }
 
+        updateStep("verify", StepStatus.SUCCESS, "Đã xác nhận & đăng nhập lại thành công")
         return enablePermissionsAndRemote(onProgress, onLog)
     }
 
-    /**
-     * Đọc toàn màn hình theo thời gian thực để đi xuyên suốt từ sau Login đến hết KingRoot:
-     * Update(Cancel) -> Security intro(OK) -> Remote Control(row) -> Enable remote control
-     * -> chờ 10s -> Attention(Still enable) -> canh KingRoot(Allow) lần đầu.
-     */
     private suspend fun enablePermissionsAndRemote(
         onProgress: (label: String, progress: Float) -> Unit,
         onLog: (String) -> Unit
     ): AirDroidFlowState {
-        // Cấp trước các quyền chuẩn qua pm grant
-        onProgress("Bước 5/6: Cấp quyền chuẩn cho AirDroid…", 0.62f)
-        var grantedCount = 0
-        for (perm in STANDARD_PERMISSIONS) {
-            val r = runShell("pm grant $PACKAGE_NAME $perm 2>&1")
-            if (r.isSuccess && r.getOrDefault("").isBlank()) {
-                grantedCount++
-            }
-        }
-        logStep(62, "Đã chạy pm grant: OK $grantedCount/${STANDARD_PERMISSIONS.size} quyền chuẩn.", onLog)
-
         var tappedSecurityOk = false
         var tappedRemoteRow = false
         var tappedEnableBtn = false
@@ -670,20 +878,28 @@ class AirDroidAutomator(
         var kingRootTapped = 0
         var openedMeOnce = false
 
-        // Vòng lặp đọc màn hình thời gian thực tối đa 22 bước (khoảng 35s) để xử lý mọi thứ tự màn hình
-        for (step in 1..22) {
-            val pct = (64 + step).coerceAtMost(84)
+        for (step in 1..26) {
+            val pct = (62 + step).coerceAtMost(84)
             var nodes = ensureAirDroidInForeground(pct, onLog)
 
-            // 1. Update available -> luôn bấm Cancel
+            // 1. Luôn dọn Update (Cancel), Quảng cáo (X/BACK) và Storage Permission (Continue/Allow)
             val cancelBtn = findUpdateCancelButton(nodes)
             if (cancelBtn != null) {
                 tap(cancelBtn, pct, "Update available -> Cancel", onLog)
-                delay(1100)
+                delay(1200)
+                continue
+            }
+            if (isPromoAdPopup(nodes)) {
+                nodes = clearBlockingPopupsAndStorage(nodes, pct, onLog).first
+                continue
+            }
+            val storageContinue = findStorageContinueButton(nodes)
+            if (storageContinue != null) {
+                nodes = clearBlockingPopupsAndStorage(nodes, pct, onLog).first
                 continue
             }
 
-            // 2. KingRoot popup -> luôn bấm Allow ngay
+            // 2. KingRoot Allow
             val krBtn = findKingRootAllow(nodes)
             if (krBtn != null) {
                 tap(krBtn, pct, "KingRoot Allow", onLog)
@@ -692,61 +908,73 @@ class AirDroidAutomator(
                 continue
             }
 
-            // 3. Popup Attention -> Still enable (nếu đã xuất hiện)
+            // 3. Popup Attention -> Still enable (xác minh đã tắt popup sau khi bấm)
             val stillBtn = findStillEnableButton(nodes)
             if (stillBtn != null) {
+                updateStep("still_kr", StepStatus.RUNNING, "Đang bấm Still enable…")
                 onProgress("Đang bấm Still enable…", 0.91f)
                 tap(stillBtn, 91, "Attention -> Still enable", onLog)
-                tappedStillEnable = true
-                delay(1200)
+                delay(1400)
+                val checkAfter = ensureAirDroidInForeground(92, onLog)
+                if (findStillEnableButton(checkAfter) == null) {
+                    tappedStillEnable = true
+                    logStep(92, "OK: Đã xác minh bấm Still enable thành công.", onLog)
+                }
                 break
             }
 
             // 4. Màn hình Remote Control có nút xanh "Enable remote control"
             val enableBtn = findEnableRemoteButton(nodes)
             if (enableBtn != null && !tappedEnableBtn) {
-                onProgress("Bước 6/6: Bấm Enable remote control…", 0.74f)
+                updateStep("enable_wait", StepStatus.RUNNING, "Đang bấm Enable remote control & chờ 10s…")
+                onProgress("Bước 9: Bấm Enable remote control…", 0.74f)
                 tap(enableBtn, 74, "Enable remote control", onLog)
                 tappedEnableBtn = true
 
-                // Đếm ngược bắt buộc 10 giây, đọc màn hình song song mỗi 2s
                 for (sec in 10 downTo 1) {
                     val pFloat = 0.75f + (10 - sec) * 0.014f
                     val pInt = (pFloat * 100).toInt()
-                    onProgress("Đang chờ bật Remote (${sec}s)…", pFloat)
+                    onProgress("Bước 9: Đếm ngược chờ bật Remote (${sec}s)…", pFloat)
+                    updateStep("enable_wait", StepStatus.RUNNING, "Đang đếm ngược chờ bật Remote: còn ${sec}s…")
                     if (sec == 10 || sec == 5 || sec == 1) {
                         logStep(pInt, "Đếm ngược 10s sau Enable remote control: còn ${sec}s…", onLog)
                     }
                     if (sec % 2 == 0) {
                         val watch = dumpUiNodes(pInt, onLog)
-                        findKingRootAllow(watch)?.let { kr ->
-                            tap(kr, pInt, "KingRoot Allow (trong 10s)", onLog)
+                        val krWatch = findKingRootAllow(watch)
+                        if (krWatch != null) {
+                            tap(krWatch, pInt, "KingRoot Allow (trong 10s)", onLog)
                             kingRootTapped++
                         }
                     }
                     delay(1000)
                 }
+                updateStep("enable_wait", StepStatus.SUCCESS, "Đã bấm Enable & chờ đủ 10s")
 
-                // Hết 10s -> đọc lại màn hình ngay để bấm nút xanh "Still enable"
-                for (retry in 1..6) {
-                    onProgress("Hết 10s — tìm nút Still enable ($retry/6)…", 0.91f)
+                // Xác minh popup Attention -> bấm Still enable
+                updateStep("still_kr", StepStatus.RUNNING, "Đang tìm nút Still enable sau 10s…")
+                for (retry in 1..7) {
+                    onProgress("Bước 10: Tìm nút Still enable ($retry/7)…", 0.91f)
                     val afterNodes = ensureAirDroidInForeground(91, onLog)
-                    findKingRootAllow(afterNodes)?.let { kr ->
-                        tap(kr, 91, "KingRoot Allow (sau 10s)", onLog)
+                    val krAfter = findKingRootAllow(afterNodes)
+                    if (krAfter != null) {
+                        tap(krAfter, 91, "KingRoot Allow (sau 10s)", onLog)
                         kingRootTapped++
                     }
                     val still = findStillEnableButton(afterNodes)
                     if (still != null) {
                         tap(still, 92, "Hết 10s -> Attention -> Still enable", onLog)
-                        tappedStillEnable = true
-                        delay(1200)
-                        break
-                    }
-                    if (retry == 6) {
+                        delay(1400)
+                        val verifyAfter = ensureAirDroidInForeground(92, onLog)
+                        if (findStillEnableButton(verifyAfter) == null) {
+                            tappedStillEnable = true
+                            logStep(92, "OK: Đã xác minh Still enable thành công.", onLog)
+                            break
+                        }
+                    } else if (retry == 7) {
                         logStep(92, "CẢNH BÁO: Hết 10s chưa thấy nút Still enable — ${summarizeVisibleScreen(afterNodes)}", onLog)
-                    } else {
-                        delay(1200)
                     }
+                    delay(1200)
                 }
                 break
             }
@@ -754,24 +982,36 @@ class AirDroidAutomator(
             // 5. Màn hình danh sách Security & Remote Features -> chọn dòng "Remote Control"
             val remoteRow = findRemoteControlRow(nodes)
             if (remoteRow != null && !tappedRemoteRow) {
-                onProgress("Bước 6/6: Chọn mục Remote Control…", 0.71f)
+                updateStep("remote_row", StepStatus.RUNNING, "Đang bấm dòng Remote Control…")
+                onProgress("Bước 8: Chọn mục Remote Control…", 0.71f)
                 tap(remoteRow, 71, "Chọn dòng Remote Control", onLog)
-                tappedRemoteRow = true
-                delay(1500)
+                delay(1600)
+                val afterRow = ensureAirDroidInForeground(71, onLog)
+                if (findEnableRemoteButton(afterRow) != null || findRemoteControlRow(afterRow) == null) {
+                    tappedRemoteRow = true
+                    updateStep("remote_row", StepStatus.SUCCESS, "Đã vào màn Remote Control")
+                } else {
+                    updateStep("remote_row", StepStatus.WARNING, "Bấm Remote Control nhưng chưa chuyển màn — thử lại")
+                }
                 continue
             }
 
             // 6. Màn hình giới thiệu Security & Remote Features -> bấm OK
             val secOk = findSecurityIntroOk(nodes)
             if (secOk != null && !tappedSecurityOk) {
-                onProgress("Bước 6/6: Bấm OK trên Security & Remote Features…", 0.68f)
+                updateStep("sec_intro", StepStatus.RUNNING, "Đang bấm OK…")
+                onProgress("Bước 7: Bấm OK trên Security & Remote Features…", 0.68f)
                 tap(secOk, 68, "Security & Remote Features -> OK", onLog)
-                tappedSecurityOk = true
-                delay(1500)
+                delay(1600)
+                val afterOk = ensureAirDroidInForeground(68, onLog)
+                if (findSecurityIntroOk(afterOk) == null) {
+                    tappedSecurityOk = true
+                    updateStep("sec_intro", StepStatus.SUCCESS, "Đã bấm OK & chuyển sang danh sách")
+                }
                 continue
             }
 
-            // 7. Quyền hệ thống Android (nếu có)
+            // 7. Quyền hệ thống Android
             val sysAllow = findSystemPermissionAllow(nodes)
             if (sysAllow != null) {
                 tap(sysAllow, pct, "System Allow", onLog)
@@ -779,7 +1019,7 @@ class AirDroidAutomator(
                 continue
             }
 
-            // 8. Nếu vẫn ở trang chủ sau Login -> mở tab Me -> tìm "Security & Remote Features"
+            // 8. Nếu ở trang chủ -> mở tab Me -> tìm "Security & Remote Features"
             val secMenu = findByTexts(nodes, "Security & Remote Features", "Security & Remote", requiredPkg = PACKAGE_NAME)
             if (secMenu != null) {
                 tap(secMenu, pct, "Mở menu Security & Remote Features", onLog)
@@ -797,14 +1037,18 @@ class AirDroidAutomator(
                 }
             }
 
-            logStep(pct, "Đang theo dõi màn hình (${step}/22): ${summarizeVisibleScreen(nodes)}", onLog)
+            logStep(pct, "Đang đọc màn hình (${step}/26): ${summarizeVisibleScreen(nodes)}", onLog)
             delay(1300)
         }
 
-        // Canh popup KingRoot "Allow" sau khi bấm Still enable (lần đầu sẽ hiện, lần 2+ không thấy thì bỏ qua)
+        if (!tappedSecurityOk) updateStep("sec_intro", StepStatus.SKIPPED, "Không hiện màn giới thiệu")
+        if (!tappedRemoteRow) updateStep("remote_row", StepStatus.WARNING, "Chưa thấy dòng Remote Control")
+        if (!tappedEnableBtn) updateStep("enable_wait", StepStatus.WARNING, "Chưa thấy nút Enable remote control")
+
+        // Canh popup KingRoot "Allow" sau khi bấm Still enable
         for (i in 1..8) {
             val pctInt = 93 + (i * 6 / 8)
-            onProgress("Đang canh popup KingRoot (${i}/8)…", pctInt / 100f)
+            onProgress("Bước 10: Canh popup KingRoot ($i/8)…", pctInt / 100f)
             delay(1600)
             val watchNodes = dumpUiNodes(pctInt, onLog)
             val kr = findKingRootAllow(watchNodes)
@@ -812,22 +1056,27 @@ class AirDroidAutomator(
                 tap(kr, pctInt, "KingRoot Allow #$i", onLog)
                 kingRootTapped++
             } else {
-                findSystemPermissionAllow(watchNodes)?.let { sysAllow ->
+                val sysAllow = findSystemPermissionAllow(watchNodes)
+                if (sysAllow != null) {
                     tap(sysAllow, pctInt, "System Allow #$i", onLog)
                 }
             }
         }
 
-        onProgress("Hoàn tất thiết lập AirDroid Remote!", 1f)
-        val summary = buildString {
-            append("HOÀN TẤT: ")
-            append("Security OK=${if (tappedSecurityOk) "OK" else "bỏ qua"}, ")
-            append("Remote row=${if (tappedRemoteRow) "OK" else "bỏ qua"}, ")
-            append("Enable=${if (tappedEnableBtn) "OK" else "chưa thấy"}, ")
-            append("Still enable=${if (tappedStillEnable) "OK" else "chưa thấy"}, ")
-            append(if (kingRootTapped > 0) "KingRoot Allow=$kingRootTapped lần." else "không thấy popup KingRoot (bỏ qua nếu từ lần 2+).")
+        val krText = when {
+            tappedStillEnable && kingRootTapped > 0 -> "Đã bấm Still enable & Allow KingRoot ($kingRootTapped lần)"
+            tappedStillEnable -> "Đã bấm Still enable (không thấy KingRoot — bỏ qua)"
+            kingRootTapped > 0 -> "Chưa thấy Still enable, đã bấm KingRoot Allow ($kingRootTapped lần)"
+            else -> "Chưa thấy Still enable & KingRoot"
         }
-        logStep(100, summary, onLog)
+        updateStep(
+            "still_kr",
+            if (tappedStillEnable || kingRootTapped > 0) StepStatus.SUCCESS else StepStatus.WARNING,
+            krText
+        )
+
+        onProgress("Hoàn tất thiết lập AirDroid Remote!", 1f)
+        logStep(100, "HOÀN TẤT: $krText", onLog)
         return AirDroidFlowState.DONE
     }
 }

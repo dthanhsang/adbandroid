@@ -1928,6 +1928,8 @@ private fun UtilitiesTab(
     var airPassword by remember { mutableStateOf("") }
     var airState by remember { mutableStateOf(AirDroidFlowState.IDLE) }
     var airLogs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var airSteps by remember { mutableStateOf(AirDroidAutomator.defaultSteps()) }
+    var showAirProgressDialog by remember { mutableStateOf(false) }
     var airJob by remember { mutableStateOf<Job?>(null) }
     val airAutomator = remember(onRunCommandResult) { AirDroidAutomator(onRunCommandResult) }
 
@@ -2311,65 +2313,190 @@ private fun UtilitiesTab(
                 )
                 Spacer(Modifier.height(8.dp))
 
-                if (airState == AirDroidFlowState.WAITING_EMAIL_VERIFY) {
-                    val triggerAirResume: () -> Unit = {
-                        if (connectedHost == null) {
-                            onToast("Hãy kết nối Box trước")
-                        } else {
-                            airJob?.cancel()
-                            airJob = scope.launch {
-                                airState = AirDroidFlowState.RUNNING
-                                taskDone = false
-                                val res = airAutomator.resumeAfterVerifyAndEnableRemote(
-                                    email = airEmail,
-                                    password = airPassword,
-                                    onProgress = { lbl, pct ->
-                                        taskLabel = lbl
-                                        taskProgress = pct
-                                    },
-                                    onLog = { line ->
-                                        airLogs = airLogs + line
-                                    }
-                                )
-                                airState = res
-                                if (res == AirDroidFlowState.DONE) {
-                                    finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                val triggerAirResume: () -> Unit = {
+                    if (connectedHost == null) {
+                        onToast("Hãy kết nối Box trước")
+                    } else {
+                        showAirProgressDialog = true
+                        airJob?.cancel()
+                        airJob = scope.launch {
+                            airState = AirDroidFlowState.RUNNING
+                            taskDone = false
+                            val res = airAutomator.resumeAfterVerifyAndEnableRemote(
+                                email = airEmail,
+                                password = airPassword,
+                                onProgress = { lbl, pct ->
+                                    taskLabel = lbl
+                                    taskProgress = pct
+                                },
+                                onLog = { line ->
+                                    airLogs = airLogs + line
+                                },
+                                onStepUpdate = { updated ->
+                                    airSteps = updated
                                 }
+                            )
+                            airState = res
+                            if (res == AirDroidFlowState.DONE) {
+                                finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
                             }
                         }
                     }
+                }
 
+                if (showAirProgressDialog) {
+                    val isBusy = airState == AirDroidFlowState.RUNNING
+                    val isWaiting = airState == AirDroidFlowState.WAITING_EMAIL_VERIFY
+                    val stepScroll = rememberScrollState()
+                    val pctDisplay = (taskProgress.coerceIn(0f, 1f) * 100).toInt()
                     AlertDialog(
-                        onDismissRequest = { /* Giữ nguyên trạng thái chờ, người dùng có thể bấm nút vàng bên dưới */ },
-                        title = { Text("Xác nhận Email AirDroid", fontWeight = FontWeight.Bold) },
+                        onDismissRequest = {
+                            if (!isBusy && !isWaiting) showAirProgressDialog = false
+                        },
+                        title = {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Tiến trình AirDroid", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                StatusChip(
+                                    label = when (airState) {
+                                        AirDroidFlowState.RUNNING -> "$pctDisplay%"
+                                        AirDroidFlowState.WAITING_EMAIL_VERIFY -> "Chờ xác nhận"
+                                        AirDroidFlowState.DONE -> "Hoàn tất"
+                                        AirDroidFlowState.ERROR -> "Lỗi"
+                                        AirDroidFlowState.IDLE -> "Sẵn sàng"
+                                    },
+                                    color = when (airState) {
+                                        AirDroidFlowState.WAITING_EMAIL_VERIFY -> palette.warning
+                                        AirDroidFlowState.DONE -> palette.success
+                                        AirDroidFlowState.ERROR -> palette.danger
+                                        else -> palette.accent
+                                    }
+                                )
+                            }
+                        },
                         text = {
-                            Text(
-                                "AirDroid đang hiển thị bảng Verification Needed. Hãy mở email ($airEmail) để xác nhận thiết bị mới, sau đó bấm Tiếp tục để ứng dụng tự bấm Sign in lại và bật Remote Control."
-                            )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                LinearProgressIndicator(
+                                    progress = { taskProgress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp)
+                                )
+                                if (!taskLabel.isNullOrBlank()) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(taskLabel.orEmpty(), fontSize = 12.sp, color = palette.textSecondary)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 310.dp)
+                                        .verticalScroll(stepScroll),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    airSteps.forEach { st ->
+                                        val icon = when (st.status) {
+                                            StepStatus.PENDING -> "○"
+                                            StepStatus.RUNNING -> "⏳"
+                                            StepStatus.SUCCESS -> "✅"
+                                            StepStatus.SKIPPED -> "⏭"
+                                            StepStatus.WARNING -> "⚠️"
+                                            StepStatus.ERROR -> "❌"
+                                        }
+                                        val tint = when (st.status) {
+                                            StepStatus.SUCCESS -> palette.success
+                                            StepStatus.RUNNING -> palette.accent
+                                            StepStatus.WARNING -> palette.warning
+                                            StepStatus.ERROR -> palette.danger
+                                            else -> palette.textSecondary
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (st.status == StepStatus.RUNNING) palette.accent.copy(alpha = 0.10f) else palette.inputBg,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.Top
+                                            ) {
+                                                Text(icon, fontSize = 13.sp, modifier = Modifier.width(24.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        st.title,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (st.status == StepStatus.RUNNING) FontWeight.Bold else FontWeight.Medium,
+                                                        color = palette.textPrimary
+                                                    )
+                                                    if (st.detail.isNotBlank()) {
+                                                        Text(
+                                                            st.detail,
+                                                            fontSize = 11.sp,
+                                                            color = tint
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (isWaiting) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Text(
+                                        "AirDroid đang hiện Verification Needed. Hãy xác nhận thiết bị mới trong email ($airEmail) rồi bấm Tiếp tục bên dưới.",
+                                        fontSize = 11.5.sp,
+                                        color = palette.warning,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Button(
+                                        onClick = triggerAirResume,
+                                        colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.MarkEmailRead, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Tôi đã xác nhận Email — Tiếp tục", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
                         },
                         confirmButton = {
-                            Button(
-                                onClick = triggerAirResume,
-                                colors = ButtonDefaults.buttonColors(containerColor = palette.warning)
-                            ) {
-                                Text("Tiếp tục", fontWeight = FontWeight.Bold)
+                            if (isBusy || isWaiting) {
+                                TextButton(
+                                    onClick = {
+                                        airJob?.cancel()
+                                        airJob = null
+                                        airState = AirDroidFlowState.IDLE
+                                        taskLabel = null
+                                        showAirProgressDialog = false
+                                        airLogs = airLogs + "[STOP] Đã dừng luồng tự động."
+                                    }
+                                ) {
+                                    Text("Dừng", color = palette.danger, fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                Button(onClick = { showAirProgressDialog = false }) {
+                                    Text("Đóng")
+                                }
                             }
                         },
                         dismissButton = {
                             TextButton(
                                 onClick = {
-                                    airJob?.cancel()
-                                    airJob = null
-                                    airState = AirDroidFlowState.IDLE
-                                    taskLabel = null
-                                    airLogs = airLogs + "[STOP] Đã huỷ chờ xác nhận Email."
-                                }
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("AirDroid Log", airLogs.joinToString("\n")))
+                                    onToast("Đã copy ${airLogs.size} dòng log!")
+                                },
+                                enabled = airLogs.isNotEmpty()
                             ) {
-                                Text("Dừng")
+                                Text("Copy log")
                             }
                         }
                     )
+                }
 
+                if (airState == AirDroidFlowState.WAITING_EMAIL_VERIFY) {
                     Button(
                         onClick = triggerAirResume,
                         colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
@@ -2395,6 +2522,8 @@ private fun UtilitiesTab(
                             }
                             airJob?.cancel()
                             airLogs = emptyList()
+                            airSteps = AirDroidAutomator.defaultSteps()
+                            showAirProgressDialog = true
                             airJob = scope.launch {
                                 airState = AirDroidFlowState.RUNNING
                                 taskDone = false
@@ -2407,6 +2536,9 @@ private fun UtilitiesTab(
                                     },
                                     onLog = { line ->
                                         airLogs = airLogs + line
+                                    },
+                                    onStepUpdate = { updated ->
+                                        airSteps = updated
                                     }
                                 )
                                 airState = res
@@ -2421,6 +2553,12 @@ private fun UtilitiesTab(
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Chạy tự động", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { showAirProgressDialog = true },
+                        enabled = airLogs.isNotEmpty() || airState != AirDroidFlowState.IDLE
+                    ) {
+                        Text("Tiến trình", fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = {

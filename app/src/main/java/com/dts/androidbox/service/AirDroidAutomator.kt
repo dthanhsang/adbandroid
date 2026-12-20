@@ -676,22 +676,25 @@ class AirDroidAutomator(
             var nodes = ensureAirDroidInForeground(pct, onLog)
 
             // 1. Update available -> luôn bấm Cancel
-            findUpdateCancelButton(nodes)?.let { cancelBtn ->
+            val cancelBtn = findUpdateCancelButton(nodes)
+            if (cancelBtn != null) {
                 tap(cancelBtn, pct, "Update available -> Cancel", onLog)
                 delay(1100)
                 continue
             }
 
             // 2. KingRoot popup -> luôn bấm Allow ngay
-            findKingRootAllow(nodes)?.let { kr ->
-                tap(kr, pct, "KingRoot Allow", onLog)
+            val krBtn = findKingRootAllow(nodes)
+            if (krBtn != null) {
+                tap(krBtn, pct, "KingRoot Allow", onLog)
                 kingRootTapped++
                 delay(1300)
                 continue
             }
 
             // 3. Popup Attention -> Still enable (nếu đã xuất hiện)
-            findStillEnableButton(nodes)?.let { stillBtn ->
+            val stillBtn = findStillEnableButton(nodes)
+            if (stillBtn != null) {
                 onProgress("Đang bấm Still enable…", 0.91f)
                 tap(stillBtn, 91, "Attention -> Still enable", onLog)
                 tappedStillEnable = true
@@ -769,7 +772,8 @@ class AirDroidAutomator(
             }
 
             // 7. Quyền hệ thống Android (nếu có)
-            findSystemPermissionAllow(nodes)?.let { sysAllow ->
+            val sysAllow = findSystemPermissionAllow(nodes)
+            if (sysAllow != null) {
                 tap(sysAllow, pct, "System Allow", onLog)
                 delay(1200)
                 continue

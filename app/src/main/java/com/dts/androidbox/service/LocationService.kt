@@ -342,4 +342,35 @@ class LocationService(private val context: Context) {
         val letters = cleaned.count { it.isLetter() }
         return digits > 0 && letters == 0
     }
+
+    suspend fun geocodeAddress(query: String): Pair<Double, Double>? = withContext(Dispatchers.IO) {
+        val clean = query.trim()
+        if (clean.length < 4) return@withContext null
+        // 1. Thử Android Geocoder hệ thống
+        val sys = runCatching {
+            val geocoder = Geocoder(context, Locale("vi", "VN"))
+            @Suppress("DEPRECATION")
+            val list = geocoder.getFromLocationName(clean, 1)
+            list?.firstOrNull()?.let { Pair(it.latitude, it.longitude) }
+        }.getOrNull()
+        if (sys != null) return@withContext sys
+
+        // 2. Dự phòng Nominatim OpenStreetMap
+        runCatching {
+            val encoded = java.net.URLEncoder.encode(clean, "UTF-8")
+            val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=vn&q=$encoded")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("User-Agent", "DTS-AndroidBox/2.17")
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val arr = org.json.JSONArray(body)
+            if (arr.length() > 0) {
+                val obj = arr.getJSONObject(0)
+                Pair(obj.getDouble("lat"), obj.getDouble("lon"))
+            } else null
+        }.getOrNull()
+    }
 }

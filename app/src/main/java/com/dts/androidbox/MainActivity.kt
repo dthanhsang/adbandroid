@@ -8,6 +8,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.RectF
+import android.graphics.Paint
+import android.graphics.Canvas
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Lifecycle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -265,6 +272,38 @@ private fun DtsAppRoot(
         checkGitHubUpdate(silent = true)
     }
     var isBusy by remember { mutableStateOf(false) }
+    val adbPrefs = remember { context.getSharedPreferences("dts_adb_session", Context.MODE_PRIVATE) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun tryAutoReconnectAdb() {
+        val lastHost = adbPrefs.getString("last_host", null)?.takeIf { it.isNotBlank() } ?: return
+        val lastPort = adbPrefs.getInt("last_port", 5555)
+        if (connectedHost != null || isBusy) return
+        scope.launch {
+            isBusy = true
+            runCatching {
+                val banner = adbClient.connect(lastHost, lastPort)
+                connectedHost = "$lastHost:$lastPort"
+                deviceBanner = banner
+                addLog(ADBLogLevel.INFO, "Tự kết nối lại ADB: $lastHost:$lastPort")
+            }
+            isBusy = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        tryAutoReconnectAdb()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                tryAutoReconnectAdb()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
 
     val logs = remember { mutableStateListOf<ADBLogEntry>() }
     val cmdHistory = remember { mutableStateListOf<CommandEntry>() }
@@ -519,6 +558,7 @@ private fun DtsAppRoot(
                                     val banner = adbClient.connect(host, port)
                                     connectedHost = "$host:$port"
                                     deviceBanner = banner
+                                    adbPrefs.edit().putString("last_host", host).putInt("last_port", port).apply()
                                     val mac = runCatching {
                                         adbClient.shell("cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address").trim()
                                     }.getOrNull()?.takeIf { it.contains(":") }
@@ -557,6 +597,7 @@ private fun DtsAppRoot(
                         onDisconnect = {
                             scope.launch {
                                 adbClient.disconnect()
+                                adbPrefs.edit().remove("last_host").remove("last_port").apply()
                                 connectedHost = null
                                 deviceBanner = null
                                 addLog(ADBLogLevel.INFO, "Đã ngắt kết nối ADB")
@@ -935,17 +976,49 @@ private fun EmbeddedInteractiveMap(
         }
     }
 
-    fun makePinDrawable(colorHex: String): GradientDrawable {
+    fun makePinDrawable(colorHex: String, labelText: String): BitmapDrawable {
         val density = context.resources.displayMetrics.density
-        val sizePx = (22 * density).toInt()
-        val strokePx = (3 * density).toInt()
         val parsed = runCatching { AndroidColor.parseColor(colorHex) }.getOrDefault(AndroidColor.parseColor("#1877F2"))
-        return GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setSize(sizePx, sizePx)
-            setColor(parsed)
-            setStroke(strokePx, AndroidColor.WHITE)
+        val shortLabel = labelText.trim().take(18)
+
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.WHITE
+            textSize = 10.5f * density
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
         }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = parsed }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 1.6f * density
+        }
+
+        val padX = 7f * density
+        val pillH = 20f * density
+        val textW = if (shortLabel.isNotEmpty()) textPaint.measureText(shortLabel) else 0f
+        val pillW = maxOf(textW + padX * 2, 22f * density)
+        val dotR = 7f * density
+        val gap = 3f * density
+        val totalW = maxOf(pillW, dotR * 2 + 6f * density).toInt() + 6
+        val totalH = (if (shortLabel.isNotEmpty()) pillH + gap + dotR * 2 else dotR * 2).toInt() + 8
+
+        val bmp = Bitmap.createBitmap(totalW, totalH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val cx = totalW / 2f
+
+        if (shortLabel.isNotEmpty()) {
+            val rect = RectF(cx - pillW / 2f, 2f, cx + pillW / 2f, 2f + pillH)
+            canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, bgPaint)
+            canvas.drawRoundRect(rect, pillH / 2f, pillH / 2f, borderPaint)
+            val fm = textPaint.fontMetrics
+            val ty = rect.centerY() - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(shortLabel, cx, ty, textPaint)
+        }
+        val dotY = totalH - dotR - 4f
+        canvas.drawCircle(cx, dotY, dotR, bgPaint)
+        canvas.drawCircle(cx, dotY, dotR, borderPaint)
+        return BitmapDrawable(context.resources, bmp)
     }
 
     Box(
@@ -979,8 +1052,8 @@ private fun EmbeddedInteractiveMap(
                             position = GeoPoint(item.lat, item.lon)
                             title = item.title
                             snippet = item.subtitle
-                            icon = makePinDrawable(item.colorHex)
-                            setAnchor(OsmMarker.ANCHOR_CENTER, OsmMarker.ANCHOR_CENTER)
+                            icon = makePinDrawable(item.colorHex, item.title)
+                            setAnchor(OsmMarker.ANCHOR_CENTER, OsmMarker.ANCHOR_BOTTOM)
                             setOnMarkerClickListener { _, _ ->
                                 selectedMarker = item
                                 mapView.controller.animateTo(GeoPoint(item.lat, item.lon))
@@ -2958,6 +3031,7 @@ private fun InstallNewForm(
     var email by remember { mutableStateOf("") }
     var internationalId by remember { mutableStateOf("") }
     var serviceId by remember { mutableStateOf("") }
+    var expiryDays by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var pasteRawText by remember { mutableStateOf("") }
     LaunchedEffect(mac) {
@@ -3083,9 +3157,10 @@ private fun InstallNewForm(
                         val filled = mutableListOf<String>()
                         p.service?.let { selectedService = it; filled += it.shortLabel }
                         if (p.mac.isNotBlank()) { mac = p.mac; filled += "MAC" }
-                        if (p.internationalId.isNotBlank()) { internationalId = p.internationalId; filled += "ID QT" }
+                        if (p.internationalId.isNotBlank()) { internationalId = p.internationalId; filled += "ID STV" }
                         if (p.serviceId.isNotBlank()) { serviceId = p.serviceId; filled += "ID DV" }
                         if (p.email.isNotBlank()) { email = p.email; filled += "Email" }
+                        if (p.expiryDays.isNotBlank()) { expiryDays = p.expiryDays; filled += "Hạn SD" }
                         if (p.note.isNotBlank()) { note = p.note; filled += "Ghi chú" }
                         if (p.room.isNotBlank()) { room = p.room; filled += "Phòng" }
                         if (p.address.isNotBlank()) { address = p.address; filled += "Địa chỉ" }
@@ -3169,9 +3244,43 @@ private fun InstallNewForm(
                 onValueChange = { address = it },
                 label = { Text("Địa chỉ lắp đặt (số nhà, ngõ, đường) *") },
                 leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    IconButton(onClick = {
+                        val q = address.trim()
+                        if (q.length >= 4) {
+                            scope.launch {
+                                gpsLoading = true
+                                val pos = locationService.geocodeAddress(q)
+                                gpsLoading = false
+                                if (pos != null) {
+                                    lat = pos.first
+                                    lon = pos.second
+                                    gpsStatusMsg = "Đã định vị theo địa chỉ đang gõ"
+                                    onToast("Đã chuyển bản đồ tới địa chỉ vừa nhập")
+                                } else {
+                                    onToast("Chưa tìm thấy toạ độ cho địa chỉ này")
+                                }
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Default.Search, contentDescription = "Định vị địa chỉ", tint = palette.accent)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 3
             )
+            LaunchedEffect(address) {
+                val q = address.trim()
+                if (q.length >= 8 && !locationService.looksLikeCoordinates(q)) {
+                    delay(1000)
+                    val pos = locationService.geocodeAddress(q)
+                    if (pos != null) {
+                        lat = pos.first
+                        lon = pos.second
+                        gpsStatusMsg = "Đã định vị theo địa chỉ đang gõ"
+                    }
+                }
+            }
 
             if (lat != null && lon != null) {
                 Spacer(Modifier.height(8.dp))
@@ -3280,7 +3389,7 @@ private fun InstallNewForm(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { selectedService = svc },
+                                    .clickable { if (selectedService != svc) { selectedService = svc; serviceId = "" } },
                                 color = if (selected) palette.accent else palette.inputBg,
                                 border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
                                 shape = RoundedCornerShape(12.dp)
@@ -3313,7 +3422,7 @@ private fun InstallNewForm(
                 OutlinedTextField(
                     value = internationalId,
                     onValueChange = { internationalId = it.trim() },
-                    label = { Text("ID quốc tế") },
+                    label = { Text("ID STV") },
                     placeholder = { Text("VD: cc1d74ac5062") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -3326,10 +3435,19 @@ private fun InstallNewForm(
                         label = { Text("ID ${selectedService.label}") },
                         placeholder = { Text("VD: deee379335894") },
                         singleLine = true,
-                        supportingText = { Text("Dịch vụ lưu vẫn là ${selectedService.label} (nhập kèm ID quốc tế ở trên)") },
+                        supportingText = { Text("Dịch vụ lưu vẫn là ${selectedService.label} (nhập kèm ID STV ở trên)") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = expiryDays,
+                    onValueChange = { expiryDays = it },
+                    label = { Text("Hạn sử dụng") },
+                    placeholder = { Text("VD: còn 74 ngày stv") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
@@ -3468,6 +3586,7 @@ private fun InstallNewForm(
                         email = email.trim().ifBlank { null },
                         internationalId = internationalId.trim().ifBlank { null },
                         serviceId = if (selectedService == BoxServiceType.INTERNATIONAL) null else serviceId.trim().ifBlank { null },
+                        expiryDays = expiryDays.trim().ifBlank { null },
                         note = note.trim().ifBlank { null },
                         latitude = lat,
                         longitude = lon,
@@ -3480,6 +3599,7 @@ private fun InstallNewForm(
                 email = ""
                 internationalId = ""
                 serviceId = ""
+                expiryDays = ""
                 note = "" 
                 photoUris = emptyList()
                 onSaved()
@@ -3525,6 +3645,13 @@ private fun InstallListView(
     var dateFilterIdx by remember { mutableIntStateOf(0) } // 0: Tất cả, 1: Hôm nay, 2: 7 ngày, 3: 30 ngày
     var actionTarget by remember { mutableStateOf<BoxInstallation?>(null) }
     var editTarget by remember { mutableStateOf<BoxInstallation?>(null) }
+    var detailTarget by remember { mutableStateOf<BoxInstallation?>(null) }
+    var renewTarget by remember { mutableStateOf<BoxInstallation?>(null) }
+    var renewDaysInput by remember { mutableStateOf("30") }
+    var dateFilter by remember { mutableIntStateOf(0) } // 0: Tất cả, 1: Hôm nay, 2: 7 ngày, 3: 30 ngày
+    var switchTarget by remember { mutableStateOf<Pair<BoxInstallation, BoxServiceType>?>(null) }
+    var switchStvId by remember { mutableStateOf("") }
+    var switchServiceId by remember { mutableStateOf("") }
     var showHistory by remember { mutableStateOf(false) }
     var previewPhotoRef by remember { mutableStateOf<String?>(null) }
 
@@ -3544,6 +3671,7 @@ private fun InstallListView(
             item.room.orEmpty().lowercase().contains(q) ||
             item.email.orEmpty().lowercase().contains(q) ||
             item.internationalId.orEmpty().lowercase().contains(q) ||
+            item.expiryDays.orEmpty().lowercase().contains(q) ||
             item.serviceId.orEmpty().lowercase().contains(q) ||
             item.note.orEmpty().lowercase().contains(q)
     }
@@ -3563,6 +3691,19 @@ private fun InstallListView(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("Tất cả", "Hôm nay", "7 ngày", "30 ngày").forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = dateFilter == idx,
+                    onClick = { dateFilter = idx },
+                    label = { Text(label, fontSize = 11.5.sp) }
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
@@ -3605,7 +3746,21 @@ private fun InstallListView(
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(currentList, key = { it.id }) { item ->
+                val nowMs = System.currentTimeMillis()
+                val dateFiltered = currentList.filter { item ->
+                    when (dateFilter) {
+                        1 -> {
+                            val calNow = Calendar.getInstance()
+                            val calItem = Calendar.getInstance().apply { timeInMillis = item.installedAt }
+                            calNow.get(Calendar.YEAR) == calItem.get(Calendar.YEAR) &&
+                                calNow.get(Calendar.DAY_OF_YEAR) == calItem.get(Calendar.DAY_OF_YEAR)
+                        }
+                        2 -> nowMs - item.installedAt <= 7L * 24 * 60 * 60 * 1000
+                        3 -> nowMs - item.installedAt <= 30L * 24 * 60 * 60 * 1000
+                        else -> true
+                    }
+                }
+                items(dateFiltered, key = { it.id }) { item ->
                     val firstPhoto = item.photoUris?.firstOrNull()
                     val firstThumb = remember(firstPhoto) { firstPhoto?.let { loadBitmapFromRef(context, it, maxDim = 220) } }
                     GlassCard(modifier = Modifier.clickable { actionTarget = item }) {
@@ -3645,12 +3800,24 @@ private fun InstallListView(
                                 Spacer(Modifier.height(4.dp))
                                 val meta = listOfNotNull(
                                     item.service.shortLabel,
-                                    item.internationalId?.takeIf { it.isNotBlank() }?.let { "ID: $it" },
+                                    item.internationalId?.takeIf { it.isNotBlank() }?.let { "ID STV: $it" },
                                     item.serviceId?.takeIf { it.isNotBlank() }?.let { "ID ${item.service.shortLabel}: $it" },
+
                                     item.room?.let { "Phòng $it" },
                                     item.email
                                 ).joinToString(" • ")
                                 Text(meta, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val liveExpText = item.expiryDisplayText()
+                                val expSoon = item.isExpiringSoon()
+                                if (!liveExpText.isNullOrBlank()) {
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = liveExpText,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (expSoon) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (expSoon) palette.danger else palette.success
+                                    )
+                                }
                             }
                         }
                         val count = item.photoUris?.size ?: 0
@@ -3663,8 +3830,20 @@ private fun InstallListView(
                                     onToast("Đã copy tin kích hoạt")
                                 },
                                 leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                                label = { Text("Copy kích hoạt", fontSize = 11.sp) }
+                                label = { Text("Copy tin", fontSize = 11.sp) }
                             )
+                            AssistChip(
+                                onClick = { detailTarget = item },
+                                leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text("Chi tiết", fontSize = 11.sp) }
+                            )
+                            if (item.actionType != InstallationActionType.RETRIEVE && item.isExpiringSoon()) {
+                                AssistChip(
+                                    onClick = { renewTarget = item; renewDaysInput = "30" },
+                                    leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = palette.danger, modifier = Modifier.size(14.dp)) },
+                                    label = { Text("Gia hạn", fontSize = 11.sp, color = palette.danger, fontWeight = FontWeight.Bold) }
+                                )
+                            }
                             if (count > 0) StatusChip(label = "$count ảnh", color = palette.accent)
                             if (item.hasLocation) {
                                 AssistChip(
@@ -3716,15 +3895,11 @@ private fun InstallListView(
                     if (!isRetrieved) {
                         BoxServiceType.entries.filter { it != target.service }.forEach { newSvc ->
                             TextButton(onClick = {
-                                boxStore.updateInstallation(
-                                    target.copy(actionType = InstallationActionType.SWITCH_SERVICE, previousService = target.service, service = newSvc),
-                                    summary = "Chuyển dịch vụ ${target.service.shortLabel} → ${newSvc.shortLabel}",
-                                    updatedBy = displayName
-                                )
-                                onDataChanged()
-                                onToast("Đã chuyển sang ${newSvc.shortLabel}")
+                                switchTarget = target to newSvc
+                                switchStvId = target.internationalId.orEmpty()
+                                switchServiceId = ""
                                 actionTarget = null
-                            }, modifier = Modifier.fillMaxWidth()) { Text("Đổi sang ${newSvc.shortLabel}") }
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Đổi sang ${newSvc.label}") }
                         }
                         TextButton(onClick = {
                             boxStore.updateInstallation(target.copy(actionType = InstallationActionType.RETRIEVE), summary = "Thu hồi box", updatedBy = displayName)
@@ -3756,12 +3931,178 @@ private fun InstallListView(
         PhotoViewerDialog(photoRef = ref, onDismiss = { previewPhotoRef = null })
     }
 
+
+
+
+    renewTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renewTarget = null },
+            title = { Text("Gia hạn Box • ${target.macAddress}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        target.expiryDisplayText() ?: "Chưa có hạn sử dụng",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.danger
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(30, 90, 180, 365).forEach { d ->
+                            FilterChip(
+                                selected = renewDaysInput == d.toString(),
+                                onClick = { renewDaysInput = d.toString() },
+                                label = { Text("+$d", fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = renewDaysInput,
+                        onValueChange = { renewDaysInput = it.filter(Char::isDigit) },
+                        label = { Text("Số ngày gia hạn thêm") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val addDays = renewDaysInput.toIntOrNull()?.takeIf { it > 0 }
+                    if (addDays == null) {
+                        onToast("Nhập số ngày gia hạn hợp lệ (> 0)")
+                        return@Button
+                    }
+                    val now = System.currentTimeMillis()
+                    val base = maxOf(target.effectiveExpiryAt() ?: now, now)
+                    val newExpiryAt = base + addDays.toLong() * 86_400_000L
+                    val newRem = (((newExpiryAt - now) + 86_399_999L) / 86_400_000L).toInt()
+                    boxStore.updateInstallation(
+                        target.copy(expiryAt = newExpiryAt, expiryDays = "còn $newRem ngày"),
+                        summary = "Gia hạn thêm $addDays ngày (còn $newRem ngày)",
+                        updatedBy = displayName
+                    )
+                    onDataChanged()
+                    onToast("Đã gia hạn +$addDays ngày (tổng còn $newRem ngày)")
+                    renewTarget = null
+                }) { Text("Xác nhận gia hạn") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renewTarget = null }) { Text("Huỷ") }
+            }
+        )
+    }
+
+    detailTarget?.let { item ->
+        val dtFmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()) }
+        AlertDialog(
+            onDismissRequest = { detailTarget = null },
+            title = { Text("Chi tiết Box • ${item.macAddress}", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("Tác vụ: ${item.actionType.label}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                    Text("Ngày giờ: ${dtFmt.format(Date(item.installedAt))}", fontSize = 12.5.sp, color = palette.textPrimary)
+                    Text("Dịch vụ: ${item.service.label}" + (item.previousService?.let { " (cũ: ${it.label})" } ?: ""), fontSize = 12.5.sp, color = palette.textPrimary)
+                    item.oldMacAddress?.takeIf { it.isNotBlank() }?.let { Text("MAC cũ: $it", fontSize = 12.5.sp, color = palette.textSecondary) }
+                    item.internationalId?.takeIf { it.isNotBlank() }?.let { Text("ID STV: $it", fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = palette.textPrimary) }
+                    item.serviceId?.takeIf { it.isNotBlank() }?.let { Text("ID ${item.service.label}: $it", fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, color = palette.accent) }
+                    item.expiryDisplayText()?.let { expText ->
+                        val expColor = if (item.isExpiringSoon()) palette.danger else palette.success
+                        Text("Hạn sử dụng: $expText", fontSize = 12.5.sp, color = expColor, fontWeight = FontWeight.Bold)
+                    }
+                    item.effectiveExpiryAt()?.let { expMs ->
+                        Text("Mốc hết hạn: ${dtFmt.format(Date(expMs))}", fontSize = 11.5.sp, color = palette.textSecondary)
+                    }
+                    item.email?.takeIf { it.isNotBlank() }?.let { Text("Email AirDroid: $it", fontSize = 12.5.sp, color = palette.success) }
+                    item.room?.takeIf { it.isNotBlank() }?.let { Text("Phòng / Tầng: $it", fontSize = 12.5.sp, color = palette.textPrimary) }
+                    Text("Địa chỉ: ${item.address}", fontSize = 12.5.sp, color = palette.textPrimary)
+                    if (item.hasLocation) {
+                        Text("GPS: ${String.format(Locale.US, "%.6f, %.6f", item.latitude, item.longitude)}", fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = palette.textSecondary)
+                    }
+                    item.note?.takeIf { it.isNotBlank() }?.let { Text("Ghi chú: $it", fontSize = 12.5.sp, color = palette.textSecondary) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("Tin Box", item.activationMessage))
+                    onToast("Đã copy tin ${item.actionType.label.lowercase()}")
+                }) { Text("Copy tin") }
+            },
+            dismissButton = {
+                TextButton(onClick = { detailTarget = null }) { Text("Đóng") }
+            }
+        )
+    }
+
+    switchTarget?.let { (target, newSvc) ->
+        AlertDialog(
+            onDismissRequest = { switchTarget = null },
+            title = { Text("Đổi dịch vụ: ${target.service.shortLabel} → ${newSvc.shortLabel}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (newSvc == BoxServiceType.INTERNATIONAL)
+                            "Dịch vụ Quốc tế dùng 1 ID duy nhất (ID STV)."
+                        else
+                            "Nhập ID mới cho ${newSvc.label} thay cho ID cũ của ${target.service.label}.",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = switchStvId,
+                        onValueChange = { switchStvId = it.trim() },
+                        label = { Text("ID STV") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (newSvc != BoxServiceType.INTERNATIONAL) {
+                        OutlinedTextField(
+                            value = switchServiceId,
+                            onValueChange = { switchServiceId = it.trim() },
+                            label = { Text("ID ${newSvc.label} mới *") },
+                            placeholder = { Text("Nhập ID ${newSvc.shortLabel} mới") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cleanSid = switchServiceId.trim()
+                    if (newSvc != BoxServiceType.INTERNATIONAL && cleanSid.isBlank()) {
+                        onToast("Vui lòng nhập ID ${newSvc.shortLabel} mới")
+                        return@TextButton
+                    }
+                    boxStore.updateInstallation(
+                        target.copy(
+                            actionType = InstallationActionType.SWITCH_SERVICE,
+                            previousService = target.service,
+                            service = newSvc,
+                            internationalId = switchStvId.trim().ifBlank { null },
+                            serviceId = if (newSvc == BoxServiceType.INTERNATIONAL) null else cleanSid
+                        ),
+                        summary = "Chuyển dịch vụ ${target.service.shortLabel} → ${newSvc.shortLabel}",
+                        updatedBy = displayName
+                    )
+                    onDataChanged()
+                    onToast("Đã chuyển sang ${newSvc.label}")
+                    switchTarget = null
+                }) { Text("Xác nhận đổi") }
+            },
+            dismissButton = {
+                TextButton(onClick = { switchTarget = null }) { Text("Huỷ") }
+            }
+        )
+    }
+
     editTarget?.let { target ->
         var mac by remember { mutableStateOf(target.macAddress) }
         var addr by remember { mutableStateOf(target.address) }
         var room by remember { mutableStateOf(target.room.orEmpty()) }
         var email by remember { mutableStateOf(target.email.orEmpty()) }
         var note by remember { mutableStateOf(target.note.orEmpty()) }
+        var addRenewDays by remember { mutableStateOf("") }
         var showEditLiveScan by remember { mutableStateOf(false) }
         val isDup = remember(mac) { boxStore.isDuplicateMac(mac, excludeId = target.id) }
         if (showEditLiveScan) {
@@ -3786,6 +4127,15 @@ private fun InstallListView(
                     OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text("Phòng") }, singleLine = true)
                     OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true)
                     OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Ghi chú") })
+                    OutlinedTextField(
+                        value = addRenewDays,
+                        onValueChange = { addRenewDays = it.filter(Char::isDigit) },
+                        label = { Text("Gia hạn thêm (ngày) — hiện ${target.expiryDisplayText() ?: "chưa đặt"}") },
+                        placeholder = { Text("VD: 30 (để trống nếu không đổi)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             },
             confirmButton = {
@@ -3798,9 +4148,26 @@ private fun InstallListView(
                             address = addr.trim(),
                             room = room.trim().ifBlank { null },
                             email = email.trim().ifBlank { null },
-                            note = note.trim().ifBlank { null }
+                            note = note.trim().ifBlank { null },
+                            expiryAt = run {
+                                val addD = addRenewDays.toIntOrNull()?.takeIf { it > 0 }
+                                if (addD != null) {
+                                    val now = System.currentTimeMillis()
+                                    val base = maxOf(target.effectiveExpiryAt() ?: now, now)
+                                    base + addD.toLong() * 86_400_000L
+                                } else target.effectiveExpiryAt()
+                            },
+                            expiryDays = run {
+                                val addD = addRenewDays.toIntOrNull()?.takeIf { it > 0 }
+                                if (addD != null) {
+                                    val now = System.currentTimeMillis()
+                                    val base = maxOf(target.effectiveExpiryAt() ?: now, now)
+                                    val newRem = (((base + addD.toLong() * 86_400_000L - now) + 86_399_999L) / 86_400_000L).toInt()
+                                    "còn $newRem ngày"
+                                } else target.expiryDays
+                            }
                         ),
-                        summary = "Cập nhật thông tin",
+                        summary = addRenewDays.toIntOrNull()?.takeIf { it > 0 }?.let { "Cập nhật & gia hạn +$it ngày" } ?: "Cập nhật thông tin",
                         updatedBy = displayName
                     )
                     onDataChanged()
@@ -4470,7 +4837,7 @@ private fun BackupTab(
                                 lat = ilat,
                                 lon = ilon,
                                 title = inst.macAddress,
-                                subtitle = listOfNotNull(inst.address, inst.room?.let { "Phòng $it" }).joinToString(" • "),
+                                subtitle = listOfNotNull(inst.address, inst.room?.let { "Phòng $it" }, inst.note?.takeIf { it.isNotBlank() }).joinToString(" • "),
                                 badge = inst.service.shortLabel,
                                 colorHex = "#FF9500"
                             )
@@ -4485,7 +4852,7 @@ private fun BackupTab(
                                 lat = blat,
                                 lon = blon,
                                 title = box.displayTitle,
-                                subtitle = listOfNotNull(box.locationName, box.address).joinToString(" • "),
+                                subtitle = listOfNotNull(box.locationName, box.address, box.note?.takeIf { it.isNotBlank() }).joinToString(" • "),
                                 badge = if (box.isCompleted) "ADB Đã làm" else "ADB",
                                 colorHex = "#31A24C"
                             )
@@ -4673,6 +5040,30 @@ private fun AboutTab(
                 onClick = { onSaveDisplayName(nameInput) },
                 modifier = Modifier.fillMaxWidth()
             ) { Text("Lưu tên hiển thị") }
+        }
+
+        GlassCard {
+            Text("Tính năng chính", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(8.dp))
+            val features = listOf(
+                "Quét LAN & Tự kết nối lại ADB" to "Tự nhận diện Wi-Fi / Hotspot, lưu Box vừa nối để tự kết nối lại khi thoát app ra vào lại.",
+                "Nhận diện MAC & gán Email AirDroid" to "Tự lấy MAC làm tên hiển thị, lưu kèm Email AirDroid và nút Gán sang lắp mới.",
+                "Tự động hoá AirDroid 10 bước" to "Tự dọn Update, Quảng cáo, Storage, Complete action using, bật Remote Control & về Home.",
+                "Lắp đặt & ID theo từng dịch vụ" to "Dán nhanh tin kích hoạt tự lọc (stv(sakura), itv = Nhật), phân biệt 1 ID STV (Quốc tế) và 2 ID (Nhật/Sakura/Newhome).",
+                "Hạn sử dụng, Chi tiết & Lọc ngày" to "Lưu Hạn sử dụng, xem Chi tiết đầy đủ kèm ngày giờ, copy đúng loại tác vụ & lọc danh sách theo ngày.",
+                "GPS & Định vị địa chỉ gõ tay" to "Tự lấy GPS tiếng Việt, gõ địa chỉ bất kỳ tự định vị ghim bản đồ & hiện nhãn MAC trên bản đồ.",
+                "Đồng bộ Nhóm Firebase (không cần login)" to "Lưu kép Local + Cloud riêng phần Lắp đặt & Nhật ký, gắn tên kỹ thuật viên theo mã nhóm.",
+                "Xuất Excel .xlsx đa sheet & JSON v4" to "Xuất đầy đủ MAC, ID STV, ID dịch vụ, Hạn sử dụng, Email AirDroid và sao lưu 2 chiều iOS ↔ Android."
+            )
+            features.forEachIndexed { idx, (title, desc) ->
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                    Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.accent)
+                    Text(desc, fontSize = 11.5.sp, color = palette.textSecondary)
+                }
+                if (idx < features.lastIndex) {
+                    HorizontalDivider(color = palette.border, thickness = 0.5.dp)
+                }
+            }
         }
 
         Text(

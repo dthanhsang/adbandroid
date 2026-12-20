@@ -85,6 +85,9 @@ data class BoxInstallation(
     val email: String? = null,
     val internationalId: String? = null,
     val serviceId: String? = null,
+    val expiryDays: String? = null,
+    @JsonAdapter(NullableIsoDateLongAdapter::class)
+    val expiryAt: Long? = null,
     val note: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
@@ -94,23 +97,81 @@ data class BoxInstallation(
 ) {
     val hasLocation: Boolean get() = latitude != null && longitude != null
 
+    /** Parse số ngày từ chuỗi như "còn 74 ngày stv" hoặc "74" */
+    fun parsedInitialExpiryDays(): Int? {
+        val raw = expiryDays?.trim() ?: return null
+        val m = Regex("""(\d+)""").find(raw) ?: return null
+        return m.groupValues[1].toIntOrNull()?.takeIf { it >= 0 }
+    }
+
+    /** Mốc hết hạn hiệu lực (ms). Nếu chưa có expiryAt nhưng có expiryDays thì tính từ installedAt. */
+    fun effectiveExpiryAt(): Long? {
+        if (expiryAt != null) return expiryAt
+        val days = parsedInitialExpiryDays() ?: return null
+        return installedAt + days.toLong() * 86_400_000L
+    }
+
+    /** Số ngày còn lại theo thời gian thực (sau đúng 24h mới trừ 1 ngày). */
+    fun remainingExpiryDays(nowMs: Long = System.currentTimeMillis()): Int? {
+        val target = effectiveExpiryAt() ?: return null
+        val diff = target - nowMs
+        if (diff <= 0L) return 0
+        // Trừ tròn theo từng chu kỳ 24h kể từ lúc lắp: ceil(diff / 24h)
+        return ((diff + 86_399_999L) / 86_400_000L).toInt()
+    }
+
+    fun isExpiringSoon(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val rem = remainingExpiryDays(nowMs) ?: return false
+        return rem <= 3
+    }
+
+    fun expiryDisplayText(nowMs: Long = System.currentTimeMillis()): String? {
+        val rem = remainingExpiryDays(nowMs) ?: return expiryDays?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            rem <= 0 -> "Đã hết hạn"
+            rem <= 3 -> "Còn $rem ngày (sắp hết hạn)"
+            else -> "Còn $rem ngày"
+        }
+    }
+
     val activationMessage: String
         get() {
             val parts = mutableListOf<String>()
             val svcKey = when (service) {
-                BoxServiceType.INTERNATIONAL -> "quốc tế"
-                BoxServiceType.JAPANESE -> "nhật"
-                BoxServiceType.SAKURA -> "sakura"
+                BoxServiceType.INTERNATIONAL -> "stv"
+                BoxServiceType.JAPANESE -> "itv"
+                BoxServiceType.SAKURA -> "stv(sakura)"
                 BoxServiceType.NEWHOME -> "newhome"
             }
-            parts += "kích hoạt dv $svcKey"
+            val actionPrefix = when (actionType) {
+                InstallationActionType.NEW_INSTALL -> "lắp mới dv $svcKey"
+                InstallationActionType.SWITCH_SERVICE -> {
+                    val prevKey = when (previousService) {
+                        BoxServiceType.INTERNATIONAL -> "stv"
+                        BoxServiceType.JAPANESE -> "itv"
+                        BoxServiceType.SAKURA -> "stv(sakura)"
+                        BoxServiceType.NEWHOME -> "newhome"
+                        null -> ""
+                    }
+                    if (prevKey.isNotEmpty()) "đổi dịch vụ $prevKey -> $svcKey" else "đổi dịch vụ $svcKey"
+                }
+                InstallationActionType.RETRIEVE -> "thu hồi box dv $svcKey"
+                InstallationActionType.REPLACE_FAULTY -> "thay thế box lỗi dv $svcKey"
+            }
+            parts += actionPrefix
             val macClean = macAddress.replace(":", "").replace("-", "").trim().lowercase()
             if (macClean.isNotEmpty()) parts += "mac: $macClean"
             internationalId?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "id: $it" }
             if (service != BoxServiceType.INTERNATIONAL) {
-                serviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "id $svcKey: $it" }
+                serviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { val sidKey = when (service) { BoxServiceType.SAKURA -> "sakura"; BoxServiceType.JAPANESE -> "itv"; BoxServiceType.NEWHOME -> "newhome"; else -> "dv" }; parts += "id $sidKey: $it" }
             }
             email?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "email: $it" }
+            val liveRem = remainingExpiryDays()
+            when {
+                liveRem != null && liveRem <= 0 -> parts += "đã hết hạn"
+                liveRem != null -> parts += "còn $liveRem ngày"
+                !expiryDays.isNullOrBlank() -> parts += expiryDays.trim()
+            }
             note?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += it }
             room?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += it }
             address.trim().takeIf { it.isNotEmpty() }?.let { parts += it }
@@ -214,6 +275,7 @@ data class ParsedActivationMessage(
     val internationalId: String = "",
     val serviceId: String = "",
     val email: String = "",
+    val expiryDays: String = "",
     val note: String = "",
     val room: String = "",
     val address: String = ""
@@ -300,11 +362,12 @@ object ActivationMessageParser {
             work = work.replace(emMatch.value, " ")
         }
 
-        // Ghi chú dạng "còn 74 ngày stv"
-        var note = ""
+        // Hạn sử dụng dạng "còn 74 ngày stv"
+        var expiryDays = ""
+        val note = ""
         val noteMatch = Regex("""(?i)\b(còn\s+\d+\s*ngày(?:\s+(?!tầng|tang|phòng|phong|số|so|ngõ|ngo|ngách|ngach|đường|duong|phố|pho)[A-Za-z0-9À-ỹ]+){0,2})""").find(work)
         if (noteMatch != null) {
-            note = noteMatch.groupValues[1].trim()
+            expiryDays = noteMatch.groupValues[1].trim()
             work = work.replace(noteMatch.value, " ")
         }
 
@@ -323,6 +386,7 @@ object ActivationMessageParser {
             internationalId = intlId,
             serviceId = serviceId,
             email = email,
+            expiryDays = expiryDays,
             note = note,
             room = room,
             address = address

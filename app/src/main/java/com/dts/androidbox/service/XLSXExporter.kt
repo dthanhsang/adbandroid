@@ -47,7 +47,7 @@ object XLSXExporter {
         }
 
         val sheet2Rows = mutableListOf(
-            listOf("STT", "Tác vụ", "MAC", "MAC cũ", "Dịch vụ", "ID quốc tế", "ID dịch vụ", "Địa chỉ", "Phòng", "Email AirDroid", "Ghi chú", "Thời gian", "Lat", "Lon")
+            listOf("STT", "Tác vụ", "MAC", "MAC cũ", "Dịch vụ", "ID STV", "ID dịch vụ", "Hạn sử dụng", "Địa chỉ", "Phòng", "Email AirDroid", "Ghi chú", "Thời gian", "Lat", "Lon")
         )
         installations.forEachIndexed { i, it ->
             sheet2Rows += listOf(
@@ -58,6 +58,7 @@ object XLSXExporter {
                 it.service.label,
                 it.internationalId.orEmpty(),
                 it.serviceId.orEmpty(),
+                it.expiryDisplayText().orEmpty(),
                 it.address,
                 it.room.orEmpty(),
                 it.email.orEmpty(),

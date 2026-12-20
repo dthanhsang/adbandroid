@@ -85,6 +85,8 @@ class BoxStore(context: Context) {
             email = item.email?.trim()?.takeIf { it.isNotEmpty() },
             internationalId = item.internationalId?.trim()?.takeIf { it.isNotEmpty() },
             serviceId = item.serviceId?.trim()?.takeIf { it.isNotEmpty() },
+            expiryDays = item.expiryDays?.trim()?.takeIf { it.isNotEmpty() },
+            expiryAt = item.expiryAt ?: item.effectiveExpiryAt(),
             note = item.note?.trim()?.takeIf { it.isNotEmpty() },
             installedAt = System.currentTimeMillis()
         )
@@ -117,6 +119,8 @@ class BoxStore(context: Context) {
             email = item.email?.trim()?.takeIf { it.isNotEmpty() },
             internationalId = item.internationalId?.trim()?.takeIf { it.isNotEmpty() },
             serviceId = item.serviceId?.trim()?.takeIf { it.isNotEmpty() },
+            expiryDays = item.expiryDays?.trim()?.takeIf { it.isNotEmpty() },
+            expiryAt = item.expiryAt ?: item.effectiveExpiryAt(),
             note = item.note?.trim()?.takeIf { it.isNotEmpty() },
             installedAt = System.currentTimeMillis()
         )

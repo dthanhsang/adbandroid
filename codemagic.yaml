@@ -7,7 +7,7 @@ workflows:
       java: 17
       # Thiết lập 1 lần trong Codemagic -> Environment variables (nhóm: dts_github):
       #   GITHUB_TOKEN = Personal Access Token có quyền Contents: Read & Write (hoặc repo)
-      #   GITHUB_REPO  = owner/repo (ví dụ: nguyenvana/DTS-Android)
+      #   GITHUB_REPO  = owner/repo (ví dụ: dthanhsang/adbandroid)
       groups:
         - dts_github
     scripts:
@@ -23,6 +23,18 @@ workflows:
             fi
           fi
           chmod +x ./gradlew
+
+      - name: Kiểm tra chữ ký cố định (keystore)
+        script: |
+          set -euo pipefail
+          KS_PATH="${DTS_KEYSTORE_PATH:-app/dts-debug.keystore}"
+          KS_PASS="${DTS_KEYSTORE_PASSWORD:-android}"
+          KS_ALIAS="${DTS_KEY_ALIAS:-androiddebugkey}"
+          if [ ! -f "$KS_PATH" ]; then
+            echo "CẢNH BÁO: Không tìm thấy $KS_PATH!"
+            exit 1
+          fi
+          keytool -list -v -keystore "$KS_PATH" -storepass "$KS_PASS" -alias "$KS_ALIAS" | grep -E "Alias|Valid from|SHA256:"
 
       - name: Build Debug APK (tự tăng version 2.0.<build>)
         script: |
@@ -47,7 +59,7 @@ workflows:
             exit 1
           fi
 
-          NOTES="Bản Debug tự động ${TAG} build từ Codemagic."
+          NOTES="Bản Debug tự động ${TAG} build từ Codemagic (chữ ký cố định)."
           echo "Tạo GitHub Release ${TAG} trên ${GITHUB_REPO}..."
 
           RELEASE_JSON=$(curl -sS -X POST \

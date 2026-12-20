@@ -18,8 +18,15 @@ android {
         }
     }
 
+    // Sử dụng keystore cố định (dts-debug.keystore) để mọi bản build trên Codemagic
+    // luôn có cùng chữ ký, tránh lỗi "Conflicting app signatures (-7)" khi cập nhật đè.
     signingConfigs {
         getByName("debug") {
+            val envKeystorePath = System.getenv("DTS_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+            storeFile = if (envKeystorePath != null) file(envKeystorePath) else file("dts-debug.keystore")
+            storePassword = System.getenv("DTS_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+            keyAlias = System.getenv("DTS_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+            keyPassword = System.getenv("DTS_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
             enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true

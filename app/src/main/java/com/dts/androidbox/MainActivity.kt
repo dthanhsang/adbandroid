@@ -1,0 +1,4298 @@
+package com.dts.androidbox
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import android.annotation.SuppressLint
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.viewinterop.AndroidView
+import android.graphics.Color as AndroidColor
+import android.graphics.drawable.GradientDrawable
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import kotlinx.coroutines.Job
+import org.osmdroid.config.Configuration
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.util.BoundingBox
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView as OsmMapView
+import org.osmdroid.views.overlay.Marker as OsmMarker
+import kotlinx.coroutines.delay
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import java.util.UUID
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.dts.androidbox.adb.DirectADBClient
+import com.dts.androidbox.model.*
+import com.dts.androidbox.service.*
+import com.dts.androidbox.ui.theme.DtsTheme
+import com.dts.androidbox.ui.LiveMACScannerDialog
+import com.dts.androidbox.ui.theme.LocalDtsPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val MUTE_YOUTUBE_CMD =
+    "pm disable --user 0 com.kingroot.kinguser/com.kingroot.common.utils.system.monitor.top.TopAppMonitorAccessibilityService && settings delete secure enabled_accessibility_services && settings put secure accessibility_enabled 0"
+
+private val DEFAULT_LAUNCHER_PACKAGES = listOf(
+    "com.android.launcher",
+    "com.oranth.tvlauncher",
+    "com.oranth.launcher"
+)
+
+private fun copyPhotoToInternalStorage(context: Context, uri: Uri): String? = runCatching {
+    val dir = File(context.filesDir, "install_photos").apply { mkdirs() }
+    val dest = File(dir, "${UUID.randomUUID()}.jpg")
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        dest.outputStream().use { output ->
+            input.copyTo(output)
+        }
+    } ?: return null
+    if (dest.exists() && dest.length() > 0L) dest.absolutePath else null
+}.getOrNull()
+
+private fun loadBitmapFromRef(context: Context, ref: String, maxDim: Int = 800): Bitmap? = runCatching {
+    val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    val isFilePath = ref.startsWith("/")
+    if (isFilePath) {
+        val f = File(ref)
+        if (!f.exists()) return null
+        BitmapFactory.decodeFile(f.absolutePath, boundsOpts)
+    } else {
+        val uri = Uri.parse(ref)
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, boundsOpts)
+        } ?: return null
+    }
+    var sample = 1
+    while (boundsOpts.outWidth / sample > maxDim || boundsOpts.outHeight / sample > maxDim) {
+        sample *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+    if (isFilePath) {
+        BitmapFactory.decodeFile(ref, decodeOpts)
+    } else {
+        val uri = Uri.parse(ref)
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        }
+    }
+}.getOrNull()
+
+@Composable
+private fun PhotoViewerDialog(
+    photoRef: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val bmp = remember(photoRef) { loadBitmapFromRef(context, photoRef, maxDim = 1600) }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center
+        ) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Ảnh đính kèm",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(16.dp)
+                )
+            } else {
+                Text("Không mở được ảnh (file đã bị xoá hoặc hết quyền truy cập).", color = Color.White, fontSize = 14.sp)
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 36.dp, end = 16.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.2f))
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Đóng", tint = Color.White)
+            }
+        }
+    }
+}
+
+enum class DtsTab(val label: String, val icon: ImageVector) {
+    CONNECT("Kết nối", Icons.Default.Wifi),
+    COMMAND("Lệnh", Icons.Default.Terminal),
+    UTILITIES("Tiện ích", Icons.Default.Widgets),
+    INSTALL("Lắp đặt", Icons.Default.Build),
+    BACKUP("Sao lưu", Icons.Default.CloudUpload),
+    ABOUT("Giới thiệu", Icons.Default.Info)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val context = LocalContext.current
+            val boxStore = remember { BoxStore(context) }
+            val firebaseSync = remember { FirebaseTeamSync(context) }
+            val adbClient = remember { DirectADBClient(context) }
+            val scanner = remember { NetworkScanner() }
+            val locationService = remember { LocationService(context) }
+
+            val darkMode by boxStore.darkMode.collectAsState()
+
+            DtsTheme(darkMode = darkMode) {
+                DtsAppRoot(
+                    boxStore = boxStore,
+                    firebaseSync = firebaseSync,
+                    adbClient = adbClient,
+                    scanner = scanner,
+                    locationService = locationService
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DtsAppRoot(
+    boxStore: BoxStore,
+    firebaseSync: FirebaseTeamSync,
+    adbClient: DirectADBClient,
+    scanner: NetworkScanner,
+    locationService: LocationService
+) {
+    val context = LocalContext.current
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+
+    var currentTab by remember { mutableStateOf(DtsTab.CONNECT) }
+    var connectedHost by remember { mutableStateOf<String?>(null) }
+    var deviceBanner by remember { mutableStateOf<String?>(null) }
+    var statusToast by remember { mutableStateOf<String?>(null) }
+    var globalTaskLabel by remember { mutableStateOf<String?>(null) }
+    var globalTaskProgress by remember { mutableFloatStateOf(0f) }
+    var globalTaskDone by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<GitHubReleaseInfo?>(null) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var updateDownloadProgress by remember { mutableFloatStateOf(0f) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    val currentVersionName = remember { GitHubUpdateChecker.getCurrentVersionName(context) }
+
+    fun checkGitHubUpdate(silent: Boolean = true) {
+        scope.launch {
+            isCheckingUpdate = true
+            val res = GitHubUpdateChecker.fetchLatestRelease(GitHubUpdateChecker.DEFAULT_REPO)
+            isCheckingUpdate = false
+            res.onSuccess { rel ->
+                if (GitHubUpdateChecker.isNewerVersion(rel.tagName, currentVersionName)) {
+                    availableUpdate = rel
+                } else if (!silent) {
+                    statusToast = "Bạn đang dùng bản mới nhất (v$currentVersionName)"
+                }
+            }.onFailure {
+                if (!silent) statusToast = "Không kiểm tra được bản cập nhật lúc này"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        checkGitHubUpdate(silent = true)
+    }
+    var isBusy by remember { mutableStateOf(false) }
+
+    val logs = remember { mutableStateListOf<ADBLogEntry>() }
+    val cmdHistory = remember { mutableStateListOf<CommandEntry>() }
+
+    val boxes by boxStore.boxes.collectAsState()
+    val macros by boxStore.macros.collectAsState()
+    val installations by boxStore.installations.collectAsState()
+    val history by boxStore.history.collectAsState()
+    val darkMode by boxStore.darkMode.collectAsState()
+    val displayName by firebaseSync.displayName.collectAsState()
+    val teamCode by firebaseSync.teamCode.collectAsState()
+
+    fun addLog(level: ADBLogLevel, msg: String, cmd: String? = null) {
+        logs.add(0, ADBLogEntry(level = level, message = msg, command = cmd))
+        if (logs.size > 300) logs.removeAt(logs.lastIndex)
+    }
+
+    fun showToast(msg: String) {
+        statusToast = msg
+    }
+
+    LaunchedEffect(statusToast) {
+        if (statusToast != null) {
+            kotlinx.coroutines.delay(2800)
+            statusToast = null
+        }
+    }
+
+    val localIpText = remember { mutableStateOf(scanner.detectNetwork().localIp) }
+    LaunchedEffect(currentTab, connectedHost) {
+        localIpText.value = scanner.detectNetwork().localIp
+    }
+
+    // Tự động đồng bộ Firebase nhóm mỗi 2.5 giây khi đang tham gia nhóm (có auto-flush offline queue)
+    LaunchedEffect(teamCode) {
+        if (teamCode.isNotBlank()) {
+            firebaseSync.startAutoPolling(
+                scope = scope,
+                onRemoteUpdate = { remote ->
+                    boxStore.mergeFromCloud(remote.installations, remote.history)
+                    if (currentTab != DtsTab.INSTALL) {
+                        firebaseSync.markUnseenRemote()
+                    }
+                },
+                getLocalInstallations = { boxStore.installations.value },
+                getLocalHistory = { boxStore.history.value }
+            )
+        } else {
+            firebaseSync.stopAutoPolling()
+        }
+    }
+
+    fun syncToCloudIfInTeam() {
+        if (firebaseSync.hasActiveTeam) {
+            scope.launch {
+                val ok = firebaseSync.pushChanges(boxStore.installations.value, boxStore.history.value)
+                if (!ok) {
+                    val err = firebaseSync.lastError.value ?: "Lỗi đồng bộ Firebase"
+                    showToast("Cloud: $err")
+                }
+            }
+        }
+    }
+
+    suspend fun runAdbShell(command: String): Result<String> {
+        val start = System.currentTimeMillis()
+        addLog(ADBLogLevel.CMD, command, command)
+        return runCatching {
+            val out = adbClient.shell(command)
+            val dur = System.currentTimeMillis() - start
+            cmdHistory.add(0, CommandEntry(command = command, output = out.trim(), succeeded = true, durationMs = dur))
+            addLog(ADBLogLevel.OUT, out.trim().ifEmpty { "(OK - không có output)" })
+            out
+        }.onFailure {
+            val dur = System.currentTimeMillis() - start
+            cmdHistory.add(0, CommandEntry(command = command, output = it.message ?: "Lỗi", succeeded = false, durationMs = dur))
+            addLog(ADBLogLevel.ERR, it.message ?: "Lỗi thực thi ADB", command)
+        }
+    }
+
+    // Tự động ẩn thanh dock khi bàn phím mở (như Facebook)
+    val isKeyboardVisible = WindowInsets.isImeVisible
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(palette.bgTop, palette.bgBottom)))
+            .systemBarsPadding()
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Header Liquid Glass giống bản iOS
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = palette.dockBg,
+                shadowElevation = 2.dp
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Badge DTS bo góc với viền gradient xanh ngọc -> xanh dương
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Color(0xFF0A1C24), Color.Black)
+                                    )
+                                )
+                                .border(
+                                    width = 1.4.dp,
+                                    brush = Brush.linearGradient(
+                                        listOf(Color(0xFF26E699), palette.accent)
+                                    ),
+                                    shape = RoundedCornerShape(10.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "DTS",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Black,
+                                color = Color(0xFF40F2AD),
+                                letterSpacing = (-0.2).sp
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "DTS",
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accent,
+                                lineHeight = 20.sp
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (connectedHost != null) palette.success
+                                            else palette.textSecondary.copy(alpha = 0.45f)
+                                        )
+                                )
+                                Text(
+                                    text = if (connectedHost != null) "Đã kết nối $connectedHost" else currentTab.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        if (connectedHost != null) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.dangerSoft,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        scope.launch {
+                                            adbClient.disconnect()
+                                            connectedHost = null
+                                            deviceBanner = null
+                                            addLog(ADBLogLevel.INFO, "Đã ngắt kết nối ADB")
+                                            showToast("Đã ngắt kết nối")
+                                        }
+                                    }
+                            ) {
+                                Text(
+                                    text = "Ngắt",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.danger,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        } else if (!localIpText.value.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.accentSoft
+                            ) {
+                                Text(
+                                    text = localIpText.value.orEmpty(),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { boxStore.setDarkMode(!darkMode) },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (darkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                contentDescription = "Chế độ sáng/tối",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.8.dp)
+                            .background(palette.border)
+                    )
+                }
+            }
+
+            globalTaskLabel?.let { lbl ->
+                TaskProgressCard(
+                    label = lbl,
+                    progress = globalTaskProgress,
+                    isDone = globalTaskDone,
+                    accentColor = palette.accent,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+            // Nội dung tab
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .imePadding()
+            ) {
+                when (currentTab) {
+                    DtsTab.CONNECT -> ConnectTab(
+                        scanner = scanner,
+                        boxes = boxes,
+                        connectedHost = connectedHost,
+                        deviceBanner = deviceBanner,
+                        isBusy = isBusy,
+                        onConnect = { host, port ->
+                            scope.launch {
+                                isBusy = true
+                                addLog(ADBLogLevel.INFO, "Đang kết nối tới $host:$port...")
+                                runCatching {
+                                    val banner = adbClient.connect(host, port)
+                                    connectedHost = "$host:$port"
+                                    deviceBanner = banner
+                                    val mac = runCatching {
+                                        adbClient.shell("cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address").trim()
+                                    }.getOrNull()?.takeIf { it.contains(":") }
+                                    val hasLocPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                                    val resolvedLoc = if (hasLocPerm && locationService.isLocationEnabled()) {
+                                        runCatching { locationService.getCurrentAddress(forceFresh = true) }.getOrNull()
+                                    } else null
+                                    boxStore.upsertBox(
+                                        AndroidBox(
+                                            nickname = "Box $host",
+                                            host = host,
+                                            port = port,
+                                            macAddress = mac,
+                                            latitude = resolvedLoc?.latitude,
+                                            longitude = resolvedLoc?.longitude,
+                                            locationName = resolvedLoc?.addressText,
+                                            lastSeen = System.currentTimeMillis()
+                                        )
+                                    )
+                                    if (resolvedLoc != null) {
+                                        val desc = resolvedLoc.addressText ?: String.format(Locale.US, "%.5f, %.5f", resolvedLoc.latitude, resolvedLoc.longitude)
+                                        addLog(ADBLogLevel.INFO, "Đã gắn GPS cho Box $host: $desc")
+                                    } else if (!hasLocPerm) {
+                                        addLog(ADBLogLevel.INFO, "Chưa cấp quyền Vị trí để tự gắn GPS cho Box đầu tiên.")
+                                    }
+                                    addLog(ADBLogLevel.INFO, "Kết nối thành công: $host:$port")
+                                    showToast(if (resolvedLoc != null) "Đã kết nối $host:$port • đã lưu GPS" else "Đã kết nối $host:$port")
+                                }.onFailure {
+                                    addLog(ADBLogLevel.ERR, it.message ?: "Không thể kết nối")
+                                    showToast("Lỗi: ${it.message}")
+                                }
+                                isBusy = false
+                            }
+                        },
+                        onDisconnect = {
+                            scope.launch {
+                                adbClient.disconnect()
+                                connectedHost = null
+                                deviceBanner = null
+                                addLog(ADBLogLevel.INFO, "Đã ngắt kết nối ADB")
+                                showToast("Đã ngắt kết nối")
+                            }
+                        },
+                        onDeleteBox = { boxStore.deleteBox(it) },
+                        onRenameBox = { box, newName ->
+                            boxStore.upsertBox(box.copy(nickname = newName, isCustomName = true))
+                        },
+                        onMuteYouTube = {
+                            if (connectedHost == null) {
+                                showToast("Hãy kết nối Box ADB trước")
+                            } else {
+                                scope.launch {
+                                    globalTaskDone = false
+                                    globalTaskLabel = "Đang tắt tiếng đọc chữ YouTube…"
+                                    globalTaskProgress = 0.2f
+                                    delay(180)
+                                    globalTaskProgress = 0.55f
+                                    val res = runAdbShell(MUTE_YOUTUBE_CMD)
+                                    globalTaskProgress = 0.9f
+                                    delay(160)
+                                    if (res.isSuccess) {
+                                        globalTaskProgress = 1f
+                                        globalTaskDone = true
+                                        globalTaskLabel = "Đã tắt tiếng đọc chữ YouTube thành công"
+                                        showToast("Đã tắt tiếng đọc chữ YouTube")
+                                    } else {
+                                        globalTaskLabel = null
+                                        showToast("Lỗi: ${res.exceptionOrNull()?.message}")
+                                    }
+                                    delay(1400)
+                                    globalTaskLabel = null
+                                }
+                            }
+                        }
+                    )
+
+                    DtsTab.COMMAND -> CommandTab(
+                        connectedHost = connectedHost,
+                        macros = macros,
+                        cmdHistory = cmdHistory,
+                        logs = logs,
+                        onRunCommandResult = { cmd -> runAdbShell(cmd) },
+                        onClearLogs = { logs.clear() },
+                        onJumpUtilities = { currentTab = DtsTab.UTILITIES },
+                        onToast = { showToast(it) }
+                    )
+
+                    DtsTab.UTILITIES -> UtilitiesTab(
+                        connectedHost = connectedHost,
+                        onRunCommandResult = { cmd -> runAdbShell(cmd) },
+                        onToast = { showToast(it) }
+                    )
+
+                    DtsTab.INSTALL -> InstallTab(
+                        boxStore = boxStore,
+                        firebaseSync = firebaseSync,
+                        locationService = locationService,
+                        adbClient = adbClient,
+                        connectedHost = connectedHost,
+                        installations = installations,
+                        history = history,
+                        displayName = displayName,
+                        onDataChanged = { syncToCloudIfInTeam() },
+                        onToast = { showToast(it) }
+                    )
+
+                    DtsTab.BACKUP -> BackupTab(
+                        context = context,
+                        boxStore = boxStore,
+                        boxes = boxes,
+                        installations = installations,
+                        history = history,
+                        onToast = { showToast(it) }
+                    )
+
+                    DtsTab.ABOUT -> AboutTab(
+                        currentVersionName = currentVersionName,
+                        isCheckingUpdate = isCheckingUpdate,
+                        onCheckUpdateNow = { checkGitHubUpdate(silent = false) },
+                        displayName = displayName,
+                        onSaveDisplayName = {
+                            firebaseSync.setDisplayName(it)
+                            showToast("Đã lưu tên hiển thị")
+                        }
+                    )
+                }
+            }
+
+            // Thanh dock Liquid Glass dưới cùng giống hệt bản iOS (tự động ẩn khi mở bàn phím)
+            AnimatedVisibility(visible = !isKeyboardVisible, enter = fadeIn(), exit = fadeOut()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = palette.dockBg,
+                    shadowElevation = 8.dp
+                ) {
+                    Column {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(0.8.dp)
+                                .background(palette.border)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            DtsTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                val pillMod = if (selected) {
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(palette.accent, palette.accentDark)
+                                            )
+                                        )
+                                } else {
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(999.dp))
+                                }
+                                Column(
+                                    modifier = pillMod
+                                        .clickable { currentTab = tab }
+                                        .padding(vertical = 8.dp, horizontal = 2.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = tab.icon,
+                                        contentDescription = tab.label,
+                                        tint = if (selected) Color.White else palette.textSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = tab.label,
+                                        fontSize = 9.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (selected) Color.White else palette.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Clip
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Toast nổi kiểu iOS
+        availableUpdate?.let { rel ->
+            AlertDialog(
+                onDismissRequest = { if (!isDownloadingUpdate) availableUpdate = null },
+                icon = { Icon(Icons.Default.SystemUpdate, contentDescription = null, tint = palette.accent) },
+                title = { Text("Có bản cập nhật mới: ${rel.tagName}", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Phiên bản hiện tại: $currentVersionName  →  Mới: ${rel.tagName}",
+                            fontSize = 12.sp,
+                            color = palette.accent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(rel.changelog, fontSize = 12.5.sp, color = palette.textPrimary)
+                        if (isDownloadingUpdate) {
+                            Spacer(Modifier.height(4.dp))
+                            TaskProgressCard(
+                                label = "Đang tải APK cập nhật…",
+                                progress = updateDownloadProgress,
+                                isDone = updateDownloadProgress >= 1f,
+                                accentColor = palette.accent
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = !isDownloadingUpdate,
+                        onClick = {
+                            val apkUrl = rel.apkDownloadUrl
+                            if (apkUrl.isNullOrBlank()) {
+                                if (rel.htmlUrl.isNotBlank()) {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                                }
+                                availableUpdate = null
+                            } else {
+                                scope.launch {
+                                    isDownloadingUpdate = true
+                                    updateDownloadProgress = 0.02f
+                                    val dl = GitHubUpdateChecker.downloadApk(context, apkUrl) { pct ->
+                                        updateDownloadProgress = pct
+                                    }
+                                    isDownloadingUpdate = false
+                                    dl.onSuccess { file ->
+                                        val started = GitHubUpdateChecker.installApk(context, file)
+                                        if (!started) {
+                                            showToast("Hãy bật cho phép cài đặt từ nguồn này rồi bấm lại Cập nhật")
+                                        } else {
+                                            availableUpdate = null
+                                        }
+                                    }.onFailure { err ->
+                                        showToast(err.message ?: "Lỗi tải APK")
+                                    }
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (rel.apkDownloadUrl.isNullOrBlank()) "Mở GitHub" else "Cập nhật ngay")
+                    }
+                },
+                dismissButton = {
+                    if (!isDownloadingUpdate) {
+                        TextButton(onClick = { availableUpdate = null }) { Text("Để sau") }
+                    }
+                }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = statusToast != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 64.dp, start = 18.dp, end = 18.dp)
+        ) {
+            val msg = statusToast.orEmpty()
+            val isErr = msg.startsWith("Lỗi") || msg.contains("HTTP") || msg.startsWith("Cloud:")
+            val tone = if (isErr) palette.danger else palette.accent
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, tone.copy(alpha = 0.35f)),
+                shadowElevation = 10.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isErr) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = tone,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = msg,
+                        color = palette.textPrimary,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), content = content)
+    }
+}
+
+@Composable
+private fun StatusChip(label: String, color: Color) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = color.copy(alpha = 0.14f)
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = color,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private data class DtsMapMarker(
+    val id: String,
+    val lat: Double,
+    val lon: Double,
+    val title: String,
+    val subtitle: String,
+    val badge: String,
+    val colorHex: String
+)
+
+private fun escapeJsString(raw: String): String =
+    raw.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
+@Composable
+private fun EmbeddedInteractiveMap(
+    markers: List<DtsMapMarker>,
+    defaultLat: Double = 21.0285,
+    defaultLon: Double = 105.8542,
+    defaultZoom: Int = 13,
+    onOpenDirections: (Double, Double) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalDtsPalette.current
+    val context = LocalContext.current
+    var selectedMarker by remember { mutableStateOf<DtsMapMarker?>(markers.firstOrNull()) }
+    val markerKey = remember(markers, defaultLat, defaultLon, defaultZoom) {
+        markers.joinToString("|") { "${it.id}:${it.lat}:${it.lon}:${it.title}:${it.badge}:${it.colorHex}" } + "@$defaultLat,$defaultLon,$defaultZoom"
+    }
+
+    LaunchedEffect(Unit) {
+        Configuration.getInstance().apply {
+            userAgentValue = context.packageName.ifBlank { "com.dts.androidbox" }
+            osmdroidTileCache = File(context.cacheDir, "osmdroid_tiles").apply { mkdirs() }
+        }
+    }
+
+    LaunchedEffect(markerKey) {
+        if (markers.isNotEmpty() && (selectedMarker == null || markers.none { it.id == selectedMarker?.id })) {
+            selectedMarker = markers.first()
+        }
+    }
+
+    fun makePinDrawable(colorHex: String): GradientDrawable {
+        val density = context.resources.displayMetrics.density
+        val sizePx = (22 * density).toInt()
+        val strokePx = (3 * density).toInt()
+        val parsed = runCatching { AndroidColor.parseColor(colorHex) }.getOrDefault(AndroidColor.parseColor("#1877F2"))
+        return GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setSize(sizePx, sizePx)
+            setColor(parsed)
+            setStroke(strokePx, AndroidColor.WHITE)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(16.dp))
+            .background(palette.inputBg)
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                OsmMapView(ctx).apply {
+                    setTileSource(TileSourceFactory.MAPNIK)
+                    setMultiTouchControls(true)
+                    isTilesScaledToDpi = true
+                    controller.setZoom(defaultZoom.toDouble())
+                    controller.setCenter(GeoPoint(defaultLat, defaultLon))
+                    setOnTouchListener { v, _ ->
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        false
+                    }
+                }
+            },
+            update = { mapView ->
+                if (mapView.tag != markerKey) {
+                    mapView.tag = markerKey
+                    mapView.overlays.clear()
+
+                    markers.forEach { item ->
+                        val m = OsmMarker(mapView).apply {
+                            position = GeoPoint(item.lat, item.lon)
+                            title = item.title
+                            snippet = item.subtitle
+                            icon = makePinDrawable(item.colorHex)
+                            setAnchor(OsmMarker.ANCHOR_CENTER, OsmMarker.ANCHOR_CENTER)
+                            setOnMarkerClickListener { _, _ ->
+                                selectedMarker = item
+                                mapView.controller.animateTo(GeoPoint(item.lat, item.lon))
+                                true
+                            }
+                        }
+                        mapView.overlays.add(m)
+                    }
+
+                    mapView.post {
+                        when {
+                            markers.size == 1 -> {
+                                val first = markers.first()
+                                mapView.controller.setZoom(17.5)
+                                mapView.controller.setCenter(GeoPoint(first.lat, first.lon))
+                            }
+                            markers.size > 1 -> {
+                                val lats = markers.map { it.lat }
+                                val lons = markers.map { it.lon }
+                                val box = BoundingBox(
+                                    lats.maxOrNull()!! + 0.002,
+                                    lons.maxOrNull()!! + 0.002,
+                                    lats.minOrNull()!! - 0.002,
+                                    lons.minOrNull()!! - 0.002
+                                )
+                                runCatching { mapView.zoomToBoundingBox(box, true, 64) }
+                            }
+                            else -> {
+                                mapView.controller.setZoom(defaultZoom.toDouble())
+                                mapView.controller.setCenter(GeoPoint(defaultLat, defaultLon))
+                            }
+                        }
+                        mapView.invalidate()
+                    }
+                }
+            }
+        )
+
+        selectedMarker?.let { sel ->
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, palette.border),
+                shadowElevation = 3.dp
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(sel.title, fontWeight = FontWeight.Bold, fontSize = 12.5.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(sel.subtitle, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = { onOpenDirections(sel.lat, sel.lon) },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.Directions, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Chỉ đường", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskProgressCard(
+    label: String,
+    progress: Float,
+    isDone: Boolean = false,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalDtsPalette.current
+    val animated by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "dtsTaskProgress"
+    )
+    val pct = (animated * 100f).toInt().coerceIn(0, 100)
+    val barColor = if (isDone) palette.success else accentColor
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = barColor.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, barColor.copy(alpha = 0.28f))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isDone) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = palette.success, modifier = Modifier.size(16.dp))
+                    } else {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = barColor)
+                    }
+                    Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "$pct%",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = barColor
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { animated },
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+                color = barColor,
+                trackColor = palette.border
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectTab(
+    scanner: NetworkScanner,
+    boxes: List<AndroidBox>,
+    connectedHost: String?,
+    deviceBanner: String?,
+    isBusy: Boolean,
+    onConnect: (String, Int) -> Unit,
+    onDisconnect: () -> Unit,
+    onDeleteBox: (String) -> Unit,
+    onRenameBox: (AndroidBox, String) -> Unit,
+    onMuteYouTube: () -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+    var hostInput by remember { mutableStateOf("") }
+    var portInput by remember { mutableStateOf("5555") }
+    var netInfo by remember { mutableStateOf(scanner.detectNetwork()) }
+    var scanning by remember { mutableStateOf(false) }
+    var scanProgress by remember { mutableFloatStateOf(0f) }
+    val discovered = remember { mutableStateListOf<DiscoveredDevice>() }
+    var renameTarget by remember { mutableStateOf<AndroidBox?>(null) }
+    var renameText by remember { mutableStateOf("") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            GlassCard {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Kết nối ADB TCP/IP", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                        Text(
+                            text = "${netInfo.mode.label}${netInfo.localIp?.let { " • IP: $it" } ?: ""}",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    IconButton(onClick = { netInfo = scanner.detectNetwork() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Kiểm tra mạng", tint = palette.accent)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = hostInput,
+                        onValueChange = { hostInput = it },
+                        label = { Text("IP TV Box") },
+                        placeholder = { Text("192.168.1.100") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = { portInput = it.filter(Char::isDigit) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.width(88.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val h = hostInput.trim()
+                            val p = portInput.toIntOrNull() ?: 5555
+                            if (h.isNotEmpty()) onConnect(h, p)
+                        },
+                        enabled = !isBusy && hostInput.isNotBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (isBusy) "Đang kết nối..." else "Kết nối")
+                    }
+                    if (connectedHost != null) {
+                        OutlinedButton(onClick = onDisconnect) { Text("Ngắt") }
+                    }
+                }
+                if (!deviceBanner.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(deviceBanner, fontSize = 11.sp, color = palette.success, maxLines = 2)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onMuteYouTube,
+                    enabled = connectedHost != null && !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.VolumeOff, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.warning)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Tắt tiếng đọc chữ YouTube nhanh", fontSize = 12.sp, color = palette.textPrimary)
+                }
+            }
+        }
+
+        item {
+            GlassCard {
+                Text("Dò tìm TV Box trong mạng LAN / Hotspot", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = {
+                        scope.launch {
+                            netInfo = scanner.detectNetwork()
+                            if (netInfo.mode == NetworkScanMode.CELLULAR_ONLY || netInfo.subnetPrefix == null) return@launch
+                            scanning = true
+                            scanProgress = 0f
+                            discovered.clear()
+                            val found = scanner.scanSubnet(netInfo, portInput.toIntOrNull() ?: 5555) { scanProgress = it }
+                            discovered.addAll(found)
+                            scanning = false
+                        }
+                    },
+                    enabled = !scanning && netInfo.mode != NetworkScanMode.CELLULAR_ONLY,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        when {
+                            netInfo.mode == NetworkScanMode.CELLULAR_ONLY -> "Chỉ có 4G/5G — Hãy bật Wi-Fi hoặc Hotspot"
+                            scanning -> "Đang quét ${(scanProgress * 100).toInt()}%..."
+                            else -> "Quét cổng 5555"
+                        }
+                    )
+                }
+                if (scanning) {
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(progress = { scanProgress }, modifier = Modifier.fillMaxWidth())
+                }
+                if (discovered.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    discovered.forEach { d ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    hostInput = d.host
+                                    portInput = d.port.toString()
+                                    onConnect(d.host, d.port)
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("${d.host}:${d.port}", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            StatusChip(label = "Kết nối", color = palette.accent)
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Danh sách Box đã lưu (${boxes.size})",
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = palette.textSecondary,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+
+        items(boxes, key = { it.id }) { box ->
+            GlassCard {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f).clickable { onConnect(box.host, box.port) }) {
+                        Text(box.displayTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                        Text(box.address, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textSecondary)
+                        if (!box.macAddress.isNullOrBlank()) {
+                            Text("MAC: ${box.macAddress}", fontSize = 11.sp, color = palette.accent)
+                        }
+                    }
+                    Row {
+                        IconButton(onClick = {
+                            renameTarget = box
+                            renameText = box.nickname
+                        }) {
+                            Icon(Icons.Default.Edit, contentDescription = "Đổi tên", tint = palette.textSecondary)
+                        }
+                        IconButton(onClick = { onDeleteBox(box.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Xoá", tint = palette.danger)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (renameTarget != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Đổi tên hiển thị Box") },
+            text = {
+                OutlinedTextField(value = renameText, onValueChange = { renameText = it }, singleLine = true, label = { Text("Tên mới") })
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    renameTarget?.let { onRenameBox(it, renameText.trim()) }
+                    renameTarget = null
+                }) { Text("Lưu") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Huỷ") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CommandTab(
+    connectedHost: String?,
+    macros: List<ADBMacro>,
+    cmdHistory: List<CommandEntry>,
+    logs: List<ADBLogEntry>,
+    onRunCommandResult: suspend (String) -> Result<String>,
+    onClearLogs: () -> Unit,
+    onJumpUtilities: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+
+    var subTab by remember { mutableIntStateOf(0) }
+    var commandText by remember { mutableStateOf("") }
+    var isRunningCmd by remember { mutableStateOf(false) }
+    var liveCmdOutput by remember { mutableStateOf("") }
+    var liveToolOutput by remember { mutableStateOf("") }
+    var isRunningTool by remember { mutableStateOf(false) }
+
+    // State riêng cho tab con Ứng dụng (hiển thị danh sách app thật giống iOS)
+    var appCategory by remember { mutableIntStateOf(0) } // 0 = Cài đặt (-3), 1 = Hệ thống (-s)
+    var userApps by remember { mutableStateOf<List<String>>(emptyList()) }
+    var systemApps by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isLoadingApps by remember { mutableStateOf(false) }
+    var appSearch by remember { mutableStateOf("") }
+    var pendingClearPkg by remember { mutableStateOf<String?>(null) }
+    var pendingUninstallPkg by remember { mutableStateOf<String?>(null) }
+
+    val subTabs = listOf("Gửi lệnh", "Công cụ", "Ứng dụng", "LogADB")
+
+    fun parsePackages(raw: String): List<String> =
+        raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("package:") }
+            .map { it.removePrefix("package:").trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+            .toList()
+
+    fun copyToClipboard(label: String, text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        onToast("Đã sao chép nội dung")
+    }
+
+    fun loadInstalledApps() {
+        if (connectedHost == null || isLoadingApps) return
+        scope.launch {
+            isLoadingApps = true
+            val uRes = onRunCommandResult("pm list packages -3")
+            val sRes = onRunCommandResult("pm list packages -s")
+            uRes.onSuccess { userApps = parsePackages(it) }
+            sRes.onSuccess { systemApps = parsePackages(it) }
+            if (uRes.isSuccess || sRes.isSuccess) {
+                onToast("Đã tải ${userApps.size} app cài đặt, ${systemApps.size} app hệ thống")
+            } else {
+                val err = uRes.exceptionOrNull()?.message ?: sRes.exceptionOrNull()?.message ?: "Không tải được danh sách ứng dụng"
+                onToast("Lỗi: $err")
+            }
+            isLoadingApps = false
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            subTabs.forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = subTab == idx,
+                    onClick = {
+                        subTab = idx
+                        if (idx == 2 && connectedHost != null && userApps.isEmpty() && systemApps.isEmpty() && !isLoadingApps) {
+                            loadInstalledApps()
+                        }
+                    },
+                    label = { Text(label) }
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        when (subTab) {
+            // ===== Tab con 0: Gửi lệnh =====
+            0 -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        GlassCard {
+                            Text(
+                                text = if (connectedHost != null) "Shell trên $connectedHost" else "Chưa kết nối Box ADB",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (connectedHost != null) palette.success else palette.warning
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = commandText,
+                                onValueChange = { commandText = it },
+                                label = { Text("Nhập lệnh ADB shell") },
+                                placeholder = { Text("getprop ro.product.model") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    val cmd = commandText.trim()
+                                    if (cmd.isNotEmpty() && !isRunningCmd) {
+                                        commandText = ""
+                                        scope.launch {
+                                            isRunningCmd = true
+                                            val res = onRunCommandResult(cmd)
+                                            liveCmdOutput = res.getOrElse { "Lỗi: ${it.message}" }
+                                                .trim()
+                                                .ifEmpty { "(OK - không có phản hồi text)" }
+                                            isRunningCmd = false
+                                        }
+                                    }
+                                },
+                                enabled = connectedHost != null && commandText.isNotBlank() && !isRunningCmd,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (isRunningCmd) "Đang chạy lệnh..." else "Chạy lệnh")
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AssistChip(
+                                    onClick = {
+                                        if (connectedHost == null) {
+                                            onToast("Hãy kết nối Box ADB trước")
+                                        } else if (!isRunningCmd) {
+                                            scope.launch {
+                                                isRunningCmd = true
+                                                val res = onRunCommandResult(MUTE_YOUTUBE_CMD)
+                                                liveCmdOutput = res.getOrElse { "Lỗi: ${it.message}" }
+                                                    .trim()
+                                                    .ifEmpty { "(Đã tắt tiếng đọc chữ YouTube)" }
+                                                onToast(if (res.isSuccess) "Đã tắt tiếng đọc chữ YouTube" else "Lỗi tắt tiếng YouTube")
+                                                isRunningCmd = false
+                                            }
+                                        }
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.VolumeOff, contentDescription = null, modifier = Modifier.size(15.dp), tint = palette.warning) },
+                                    label = { Text("Tắt đọc chữ YouTube") }
+                                )
+                                macros.forEach { m ->
+                                    AssistChip(
+                                        onClick = {
+                                            if (connectedHost != null && !isRunningCmd) {
+                                                scope.launch {
+                                                    isRunningCmd = true
+                                                    val res = onRunCommandResult(m.command)
+                                                    liveCmdOutput = res.getOrElse { "Lỗi: ${it.message}" }
+                                                        .trim()
+                                                        .ifEmpty { "(OK - không có phản hồi text)" }
+                                                    isRunningCmd = false
+                                                }
+                                            }
+                                        },
+                                        label = { Text(m.title) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Khung phản hồi CMD trực tiếp (giống liveOutputCard bên iOS)
+                    item {
+                        GlassCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Phản hồi (CMD)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.textPrimary)
+                                if (liveCmdOutput.isNotBlank()) {
+                                    TextButton(onClick = { copyToClipboard("DTS CMD Output", liveCmdOutput) }) {
+                                        Text("Copy", fontSize = 12.sp, color = palette.accent)
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.terminalBg)
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = liveCmdOutput.ifBlank { "C:\\> Chưa có phản hồi từ Box." },
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.5.sp,
+                                    color = palette.terminalGreen
+                                )
+                            }
+                        }
+                    }
+
+                    if (cmdHistory.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "Lịch sử lệnh (${cmdHistory.size})",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = palette.textPrimary
+                            )
+                        }
+                    }
+
+                    items(cmdHistory, key = { it.id }) { entry ->
+                        GlassCard {
+                            Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    "$ ${entry.command}",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = palette.accent,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text("${entry.durationMs}ms", fontSize = 11.sp, color = palette.textSecondary)
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = entry.output.ifBlank { "(Trống)" },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = if (entry.succeeded) palette.textPrimary else palette.danger
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ===== Tab con 1: Công cụ =====
+            1 -> {
+                fun runTool(cmd: String) {
+                    if (connectedHost == null) {
+                        onToast("Hãy kết nối Box ADB trước")
+                        return
+                    }
+                    scope.launch {
+                        isRunningTool = true
+                        val res = onRunCommandResult(cmd)
+                        liveToolOutput = res.getOrElse { "Lỗi: ${it.message}" }
+                            .trim()
+                            .ifEmpty { "(Đã thực thi xong)" }
+                        if (res.isSuccess) onToast("Đã chạy lệnh xong")
+                        else onToast("Lỗi: ${res.exceptionOrNull()?.message}")
+                        isRunningTool = false
+                    }
+                }
+
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    item {
+                        GlassCard {
+                            Text("Chẩn đoán sức khoẻ Box", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Spacer(Modifier.height(6.dp))
+                            Button(
+                                onClick = {
+                                    runTool("echo '--- MODEL ---'; getprop ro.product.model; echo '--- ANDROID ---'; getprop ro.build.version.release; echo '--- RAM ---'; free -m; echo '--- DISK ---'; df -h /data; echo '--- MAC ---'; cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address")
+                                },
+                                enabled = connectedHost != null && !isRunningTool,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(if (isRunningTool) "Đang chẩn đoán..." else "Chạy chẩn đoán nhanh") }
+                        }
+                    }
+                    if (liveToolOutput.isNotBlank()) {
+                        item {
+                            GlassCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Kết quả trực tiếp", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.textPrimary)
+                                    TextButton(onClick = { copyToClipboard("DTS Diagnostic", liveToolOutput) }) {
+                                        Text("Copy", fontSize = 12.sp, color = palette.accent)
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.terminalBg)
+                                        .padding(10.dp)
+                                ) {
+                                    Text(
+                                        text = liveToolOutput,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = palette.terminalGreen
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        GlassCard {
+                            Text("Nguồn & Khởi động Box", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { runTool("reboot") },
+                                    enabled = connectedHost != null && !isRunningTool,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Khởi động lại") }
+                                OutlinedButton(
+                                    onClick = { runTool("input keyevent 26") },
+                                    enabled = connectedHost != null && !isRunningTool,
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Nút nguồn") }
+                            }
+                        }
+                    }
+                    item {
+                        GlassCard {
+                            Text("Tắt tiếng đọc chữ YouTube nhanh", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Text("Tắt dịch vụ Accessibility KingRoot gây lỗi đọc chữ trên YouTube TV.", fontSize = 12.sp, color = palette.textSecondary)
+                            Spacer(Modifier.height(6.dp))
+                            Button(
+                                onClick = { runTool(MUTE_YOUTUBE_CMD) },
+                                enabled = connectedHost != null && !isRunningTool,
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.VolumeOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Tắt đọc chữ YouTube")
+                            }
+                        }
+                    }
+                    item {
+                        GlassCard {
+                            Text("Đồng bộ thời gian (Việt Nam)", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Spacer(Modifier.height(6.dp))
+                            Button(
+                                onClick = {
+                                    runTool("setprop persist.sys.timezone Asia/Ho_Chi_Minh; settings put global auto_time 1; date")
+                                },
+                                enabled = connectedHost != null && !isRunningTool,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Đặt múi giờ Asia/Ho_Chi_Minh") }
+                        }
+                    }
+                    item {
+                        GlassCard {
+                            Text("Launcher & Tiện ích nâng cao", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(onClick = onJumpUtilities, modifier = Modifier.fillMaxWidth()) {
+                                Text("Mở tab Tiện ích")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ===== Tab con 2: Ứng dụng (hiển thị danh sách app & 4 nút thao tác giống iOS) =====
+            2 -> {
+                val sourceList = if (appCategory == 0) userApps else systemApps
+                val q = appSearch.trim().lowercase()
+                val filtered = if (q.isEmpty()) sourceList else sourceList.filter { it.lowercase().contains(q) }
+
+                Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GlassCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Ứng dụng trên Box", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                            Button(
+                                onClick = { loadInstalledApps() },
+                                enabled = connectedHost != null && !isLoadingApps,
+                                shape = RoundedCornerShape(999.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Text(if (isLoadingApps) "Đang tải…" else "Làm mới", fontSize = 12.sp)
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Cài đặt (${userApps.size})", "Hệ thống (${systemApps.size})").forEachIndexed { idx, label ->
+                                val active = appCategory == idx
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { appCategory = idx },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (active) palette.accent else palette.inputBg
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (active) Color.White else palette.textPrimary,
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        maxLines = 1,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = appSearch,
+                            onValueChange = { appSearch = it },
+                            placeholder = { Text("Tìm tên package (vd: youtube, netflix…)") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (filtered.isEmpty()) {
+                        GlassCard {
+                            Text(
+                                text = when {
+                                    connectedHost == null -> "Hãy kết nối ADB trước."
+                                    isLoadingApps -> "Đang tải danh sách ứng dụng từ Box…"
+                                    sourceList.isEmpty() -> "Bấm Làm mới để liệt kê ứng dụng ${if (appCategory == 0) "cài đặt" else "hệ thống"} trên Box."
+                                    else -> "Không tìm thấy ứng dụng khớp từ khoá \"$appSearch\"."
+                                },
+                                fontSize = 12.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(filtered, key = { it }) { pkg ->
+                                GlassCard {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = pkg,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        StatusChip(
+                                            label = if (appCategory == 0) "Cài đặt" else "Hệ thống",
+                                            color = if (appCategory == 0) palette.accent else palette.warning
+                                        )
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        AppActionBtn("Mở", palette.accent, Modifier.weight(1f)) {
+                                            scope.launch {
+                                                val res = onRunCommandResult("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+                                                onToast(if (res.isSuccess) "Đã mở $pkg" else "Lỗi mở $pkg: ${res.exceptionOrNull()?.message}")
+                                            }
+                                        }
+                                        AppActionBtn("Ép dừng", palette.warning, Modifier.weight(1f)) {
+                                            scope.launch {
+                                                val res = onRunCommandResult("am force-stop $pkg")
+                                                onToast(if (res.isSuccess) "Đã ép dừng $pkg" else "Lỗi: ${res.exceptionOrNull()?.message}")
+                                            }
+                                        }
+                                        AppActionBtn("Xoá DL", palette.textSecondary, Modifier.weight(1f)) {
+                                            pendingClearPkg = pkg
+                                        }
+                                        AppActionBtn("Gỡ", palette.danger, Modifier.weight(1f)) {
+                                            pendingUninstallPkg = pkg
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ===== Tab con 3: LogADB =====
+            3 -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Nhật ký ADB (${logs.size})", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    TextButton(onClick = onClearLogs) { Text("Xoá log") }
+                }
+                val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(logs, key = { it.id }) { l ->
+                        Text(
+                            text = "[${fmt.format(Date(l.timestamp))}] [${l.level.tag}] ${l.message}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = when (l.level) {
+                                ADBLogLevel.ERR -> palette.danger
+                                ADBLogLevel.WARN -> palette.warning
+                                ADBLogLevel.CMD -> palette.accent
+                                else -> palette.textPrimary
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    pendingClearPkg?.let { pkg ->
+        AlertDialog(
+            onDismissRequest = { pendingClearPkg = null },
+            title = { Text("Xoá dữ liệu ứng dụng?") },
+            text = { Text("Bạn có chắc muốn xoá toàn bộ dữ liệu & cache của \"$pkg\"?") },
+            confirmButton = {
+                Button(onClick = {
+                    val target = pkg
+                    pendingClearPkg = null
+                    scope.launch {
+                        val res = onRunCommandResult("pm clear $target")
+                        onToast(if (res.isSuccess) "Đã xoá dữ liệu $target" else "Lỗi: ${res.exceptionOrNull()?.message}")
+                    }
+                }) { Text("Xoá dữ liệu") }
+            },
+            dismissButton = { TextButton(onClick = { pendingClearPkg = null }) { Text("Huỷ") } }
+        )
+    }
+
+    pendingUninstallPkg?.let { pkg ->
+        AlertDialog(
+            onDismissRequest = { pendingUninstallPkg = null },
+            title = { Text("Gỡ cài đặt ứng dụng?") },
+            text = { Text("Bạn có chắc muốn gỡ \"$pkg\" khỏi TV Box?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = pkg
+                        pendingUninstallPkg = null
+                        scope.launch {
+                            val res = onRunCommandResult("pm uninstall $target")
+                            if (res.isSuccess) {
+                                userApps = userApps.filterNot { it == target }
+                                systemApps = systemApps.filterNot { it == target }
+                                onToast("Đã gỡ $target")
+                            } else {
+                                onToast("Lỗi gỡ $target: ${res.exceptionOrNull()?.message}")
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger)
+                ) { Text("Gỡ cài đặt") }
+            },
+            dismissButton = { TextButton(onClick = { pendingUninstallPkg = null }) { Text("Huỷ") } }
+        )
+    }
+}
+
+@Composable
+private fun AppActionBtn(
+    title: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(7.dp),
+        color = color.copy(alpha = 0.12f)
+    ) {
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = color,
+            modifier = Modifier.padding(vertical = 6.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            maxLines = 1
+        )
+    }
+}
+
+private data class ScannedLauncherEntry(
+    val component: String,
+    val pkg: String,
+    val category: String // "HOME", "TV", "APP"
+)
+
+@Composable
+private fun UtilitiesTab(
+    connectedHost: String?,
+    onRunCommandResult: suspend (String) -> Result<String>,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var currentLauncher by remember { mutableStateOf("") }
+    var launcherEntries by remember { mutableStateOf<List<ScannedLauncherEntry>>(emptyList()) }
+    var launcherFilter by remember { mutableIntStateOf(0) } // 0: HOME, 1: TV, 2: Tất cả
+    var launcherSearch by remember { mutableStateOf("") }
+    var isScanningLaunchers by remember { mutableStateOf(false) }
+    var disableDefaultsOnSwitch by remember { mutableStateOf(true) }
+    var launcherStatusText by remember { mutableStateOf("") }
+
+    var airEmail by remember { mutableStateOf("") }
+    var airPassword by remember { mutableStateOf("") }
+    var airState by remember { mutableStateOf(AirDroidFlowState.IDLE) }
+    var airLogs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var airJob by remember { mutableStateOf<Job?>(null) }
+    val airAutomator = remember(onRunCommandResult) { AirDroidAutomator(onRunCommandResult) }
+
+    var taskLabel by remember { mutableStateOf<String?>(null) }
+    var taskProgress by remember { mutableFloatStateOf(0f) }
+    var taskDone by remember { mutableStateOf(false) }
+
+    suspend fun finishTask(label: String, delayMs: Long = 1400L) {
+        taskProgress = 1f
+        taskDone = true
+        taskLabel = label
+        delay(delayMs)
+        taskLabel = null
+        taskDone = false
+    }
+
+    fun scanLaunchers() {
+        if (connectedHost == null || isScanningLaunchers) return
+        scope.launch {
+            isScanningLaunchers = true
+            taskDone = false
+            taskLabel = "Đang lấy Launcher mặc định hiện tại…"
+            taskProgress = 0.15f
+
+            val curOut = onRunCommandResult(
+                "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || dumpsys activity activities 2>/dev/null | grep -m1 mResumedActivity"
+            ).getOrDefault("")
+            val curComp = curOut.lineSequence()
+                .map { it.trim() }
+                .lastOrNull { it.contains("/") && !it.contains(" ") && !it.contains("=") }
+                .orEmpty()
+            currentLauncher = curComp
+
+            val map = linkedMapOf<String, ScannedLauncherEntry>()
+            fun parseInto(rawOut: String, category: String) {
+                rawOut.lineSequence().forEach { line ->
+                    val clean = line.trim().trim(':', ',', ';', '(', ')', '[', ']')
+                    if (!clean.contains("/") || clean.contains(" ") || clean.contains("=")) return@forEach
+                    if (clean.startsWith("/") || clean.startsWith("android/")) return@forEach
+                    val pkg = clean.substringBefore("/")
+                    if (!pkg.contains(".")) return@forEach
+                    val existing = map[clean]
+                    if (existing == null || (existing.category == "APP" && category != "APP") || (existing.category == "TV" && category == "HOME")) {
+                        map[clean] = ScannedLauncherEntry(clean, pkg, category)
+                    }
+                }
+            }
+
+            if (curComp.isNotBlank()) parseInto(curComp, "HOME")
+
+            taskLabel = "Đang quét tất cả Home Launcher…"
+            taskProgress = 0.35f
+            val homeOut = onRunCommandResult(
+                "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null || pm query-activities -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null"
+            ).getOrDefault("")
+            parseInto(homeOut, "HOME")
+
+            taskLabel = "Đang quét Launcher Android TV (Leanback)…"
+            taskProgress = 0.62f
+            val tvOut = onRunCommandResult(
+                "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER 2>/dev/null || pm query-activities -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER 2>/dev/null"
+            ).getOrDefault("")
+            parseInto(tvOut, "TV")
+
+            taskLabel = "Đang quét toàn bộ ứng dụng có Launcher…"
+            taskProgress = 0.86f
+            val appOut = onRunCommandResult(
+                "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null || pm query-activities -a android.intent.action.MAIN -c android.intent.category.LAUNCHER 2>/dev/null"
+            ).getOrDefault("")
+            parseInto(appOut, "APP")
+
+            val sorted = map.values.sortedWith(
+                compareBy<ScannedLauncherEntry>(
+                    { it.component != currentLauncher },
+                    { when (it.category) { "HOME" -> 0; "TV" -> 1; else -> 2 } },
+                    { it.pkg.lowercase() }
+                )
+            )
+            launcherEntries = sorted
+            val homeCount = sorted.count { it.category == "HOME" }
+            val tvCount = sorted.count { it.category == "TV" }
+            launcherStatusText = if (sorted.isEmpty()) {
+                "Không quét được ứng dụng nào — kiểm tra kết nối ADB hoặc bấm Quét lại."
+            } else {
+                "Đã quét: $homeCount HOME • $tvCount TV • ${sorted.size} tổng cộng"
+            }
+            if (homeCount == 0 && sorted.isNotEmpty()) launcherFilter = 2
+            isScanningLaunchers = false
+            finishTask("Hoàn tất quét ${sorted.size} ứng dụng Launcher", 900L)
+        }
+    }
+
+    LaunchedEffect(connectedHost) {
+        if (connectedHost != null) {
+            scanLaunchers()
+        } else {
+            currentLauncher = ""
+            launcherEntries = emptyList()
+            launcherStatusText = ""
+        }
+    }
+
+    val homeCount = remember(launcherEntries) { launcherEntries.count { it.category == "HOME" } }
+    val tvCount = remember(launcherEntries) { launcherEntries.count { it.category == "TV" } }
+    val filteredEntries = remember(launcherEntries, launcherFilter, launcherSearch) {
+        val q = launcherSearch.trim().lowercase()
+        launcherEntries.filter { entry ->
+            val matchTab = when (launcherFilter) {
+                0 -> entry.category == "HOME"
+                1 -> entry.category == "TV"
+                else -> true
+            }
+            val matchQ = q.isEmpty() || entry.component.lowercase().contains(q) || entry.pkg.lowercase().contains(q)
+            matchTab && matchQ
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        taskLabel?.let { lbl ->
+            item {
+                TaskProgressCard(
+                    label = lbl,
+                    progress = taskProgress,
+                    isDone = taskDone,
+                    accentColor = palette.accent
+                )
+            }
+        }
+
+        // Card Launcher mặc định (quét toàn bộ app có Launcher)
+        item {
+            GlassCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Đổi Launcher mặc định", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                    Button(
+                        onClick = { scanLaunchers() },
+                        enabled = connectedHost != null && !isScanningLaunchers,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(if (isScanningLaunchers) "Đang quét…" else "Quét lại", fontSize = 11.5.sp)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                if (currentLauncher.isNotBlank()) {
+                    StatusChip(label = "Hiện tại: $currentLauncher", color = palette.success)
+                    Spacer(Modifier.height(6.dp))
+                }
+                if (launcherStatusText.isNotBlank()) {
+                    Text(launcherStatusText, fontSize = 11.5.sp, color = palette.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "Tắt launcher gốc khi đổi",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = disableDefaultsOnSwitch,
+                        onCheckedChange = { disableDefaultsOnSwitch = it }
+                    )
+                }
+
+                if (launcherEntries.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "HOME ($homeCount)",
+                            "TV ($tvCount)",
+                            "Tất cả (${launcherEntries.size})"
+                        ).forEachIndexed { idx, lbl ->
+                            FilterChip(
+                                selected = launcherFilter == idx,
+                                onClick = { launcherFilter = idx },
+                                label = { Text(lbl, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = launcherSearch,
+                        onValueChange = { launcherSearch = it },
+                        placeholder = { Text("Tìm package / launcher…", fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+                if (connectedHost == null) {
+                    Text("Hãy kết nối ADB trước để tự động quét Launcher trên Box.", fontSize = 12.sp, color = palette.warning)
+                } else if (isScanningLaunchers && launcherEntries.isEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("Đang tự động quét toàn bộ ứng dụng có Launcher…", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                } else if (filteredEntries.isEmpty()) {
+                    Text("Không có mục nào khớp bộ lọc hiện tại.", fontSize = 12.sp, color = palette.textSecondary)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        filteredEntries.forEach { entry ->
+                            val isCurrent = entry.component == currentLauncher
+                            val badgeColor = when (entry.category) {
+                                "HOME" -> palette.accent
+                                "TV" -> palette.warning
+                                else -> palette.textSecondary
+                            }
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isCurrent) palette.successSoft else palette.inputBg
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            StatusChip(label = entry.category, color = badgeColor)
+                                            if (isCurrent) StatusChip(label = "Hiện tại", color = palette.success)
+                                        }
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            text = entry.component,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp,
+                                            color = palette.textPrimary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    if (!isCurrent) {
+                                        Button(
+                                            onClick = {
+                                                scope.launch {
+                                                    taskDone = false
+                                                    val targetPkg = entry.pkg
+                                                    val curPkg = currentLauncher.substringBefore("/")
+                                                    val toDisable = linkedSetOf<String>()
+                                                    if (disableDefaultsOnSwitch) {
+                                                        if (curPkg.isNotBlank() && curPkg != targetPkg && curPkg != "android" && curPkg != "com.android.settings") {
+                                                            toDisable.add(curPkg)
+                                                        }
+                                                        DEFAULT_LAUNCHER_PACKAGES.filter { it != targetPkg }.forEach { toDisable.add(it) }
+                                                    }
+                                                    val totalSteps = toDisable.size + 2
+                                                    var doneSteps = 0
+                                                    toDisable.forEach { pkg ->
+                                                        doneSteps++
+                                                        taskLabel = "Đang tắt launcher gốc: $pkg"
+                                                        taskProgress = doneSteps.toFloat() / totalSteps
+                                                        onRunCommandResult("pm disable-user --user 0 $pkg")
+                                                    }
+                                                    doneSteps++
+                                                    taskLabel = "Đang đặt mặc định: $targetPkg"
+                                                    taskProgress = doneSteps.toFloat() / totalSteps
+                                                    val res = onRunCommandResult("cmd package set-home-activity ${entry.component}; input keyevent 3")
+                                                    if (res.isSuccess) {
+                                                        onToast("Đã đặt Launcher mặc định: $targetPkg")
+                                                        finishTask("Đã chuyển sang $targetPkg", 1200L)
+                                                        scanLaunchers()
+                                                    } else {
+                                                        taskLabel = null
+                                                        onToast("Lỗi: ${res.exceptionOrNull()?.message}")
+                                                    }
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("Đặt mặc định", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box trước")
+                            } else {
+                                scope.launch {
+                                    taskDone = false
+                                    DEFAULT_LAUNCHER_PACKAGES.forEachIndexed { idx, pkg ->
+                                        taskLabel = "Đang khôi phục: $pkg"
+                                        taskProgress = (idx + 1).toFloat() / (DEFAULT_LAUNCHER_PACKAGES.size + 1)
+                                        onRunCommandResult("pm enable --user 0 $pkg")
+                                    }
+                                    onToast("Đã bật lại Launcher gốc")
+                                    finishTask("Đã khôi phục Launcher gốc", 1200L)
+                                    scanLaunchers()
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Khôi phục gốc", fontSize = 12.sp) }
+                    OutlinedButton(
+                        onClick = {
+                            if (connectedHost == null) onToast("Hãy kết nối Box trước")
+                            else scope.launch { onRunCommandResult("am start -a android.settings.HOME_SETTINGS") }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Mở cài đặt Home", fontSize = 12.sp) }
+                }
+            }
+        }
+
+        // AirDroid Auto-Login & Remote (com.sand.airdroid, English UI)
+        item {
+            GlassCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("AirDroid Tự động (Remote)", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                    StatusChip(
+                        label = when (airState) {
+                            AirDroidFlowState.IDLE -> "Sẵn sàng"
+                            AirDroidFlowState.RUNNING -> "Đang chạy…"
+                            AirDroidFlowState.WAITING_EMAIL_VERIFY -> "Chờ xác nhận Email"
+                            AirDroidFlowState.DONE -> "Hoàn tất"
+                            AirDroidFlowState.ERROR -> "Lỗi"
+                        },
+                        color = when (airState) {
+                            AirDroidFlowState.WAITING_EMAIL_VERIFY -> palette.warning
+                            AirDroidFlowState.DONE -> palette.success
+                            AirDroidFlowState.ERROR -> palette.danger
+                            AirDroidFlowState.RUNNING -> palette.accent
+                            AirDroidFlowState.IDLE -> palette.textSecondary
+                        }
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Mở com.sand.airdroid → tự điền Email/Pass → tạm dừng chờ xác nhận Email → cấp quyền → chờ 10s bật Remote → tự bấm Allow KingRoot.",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = airEmail,
+                    onValueChange = { airEmail = it },
+                    label = { Text("Email AirDroid (chỉ lưu tạm trên máy)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = airPassword,
+                    onValueChange = { airPassword = it },
+                    label = { Text("Mật khẩu AirDroid") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+
+                if (airState == AirDroidFlowState.WAITING_EMAIL_VERIFY) {
+                    Button(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box trước")
+                            } else {
+                                airJob?.cancel()
+                                airJob = scope.launch {
+                                    airState = AirDroidFlowState.RUNNING
+                                    taskDone = false
+                                    val res = airAutomator.resumeAfterVerifyAndEnableRemote(
+                                        email = airEmail,
+                                        password = airPassword,
+                                        onProgress = { lbl, pct ->
+                                            taskLabel = lbl
+                                            taskProgress = pct
+                                        },
+                                        onLog = { line ->
+                                            airLogs = airLogs + line
+                                        }
+                                    )
+                                    airState = res
+                                    if (res == AirDroidFlowState.DONE) {
+                                        finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                    }
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.MarkEmailRead, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Tôi đã xác nhận Email — Tiếp tục", fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box ADB trước")
+                                return@Button
+                            }
+                            if (airEmail.isBlank() || airPassword.isBlank()) {
+                                onToast("Vui lòng nhập Email & Mật khẩu AirDroid")
+                                return@Button
+                            }
+                            airJob?.cancel()
+                            airLogs = emptyList()
+                            airJob = scope.launch {
+                                airState = AirDroidFlowState.RUNNING
+                                taskDone = false
+                                val res = airAutomator.startLogin(
+                                    email = airEmail,
+                                    password = airPassword,
+                                    onProgress = { lbl, pct ->
+                                        taskLabel = lbl
+                                        taskProgress = pct
+                                    },
+                                    onLog = { line ->
+                                        airLogs = airLogs + line
+                                    }
+                                )
+                                airState = res
+                                if (res == AirDroidFlowState.DONE) {
+                                    finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                }
+                            }
+                        },
+                        enabled = airState != AirDroidFlowState.RUNNING,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Chạy tự động", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            airJob?.cancel()
+                            airJob = null
+                            airState = AirDroidFlowState.IDLE
+                            taskLabel = null
+                            airLogs = airLogs + "[STOP] Đã dừng luồng tự động."
+                        },
+                        enabled = airState == AirDroidFlowState.RUNNING || airState == AirDroidFlowState.WAITING_EMAIL_VERIFY
+                    ) {
+                        Text("Dừng", fontSize = 12.sp)
+                    }
+                }
+
+                if (airLogs.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Log chi tiết (${airLogs.size} dòng)",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("AirDroid Log", airLogs.joinToString("\n")))
+                                    onToast("Đã copy ${airLogs.size} dòng log AirDroid")
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) { Text("Copy log", fontSize = 11.sp) }
+                            TextButton(
+                                onClick = { airLogs = emptyList() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) { Text("Xoá", fontSize = 11.sp, color = palette.danger) }
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp, max = 260.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.terminalBg
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .padding(10.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            airLogs.forEach { ln ->
+                                val lineColor = when {
+                                    ln.contains("LỖI") -> palette.terminalRed
+                                    ln.contains("CẢNH BÁO") || ln.contains("TẠM DỪNG") || ln.contains("PHÁT HIỆN") -> palette.warning
+                                    ln.contains("HOÀN TẤT") || ln.contains("OK:") -> palette.terminalGreen
+                                    else -> palette.terminalText
+                                }
+                                Text(
+                                    text = ln,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.5.sp,
+                                    color = lineColor
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // tvOS / tvMacOS Launcher
+        item {
+            GlassCard {
+                Text("tvOS / tvMacOS Launcher", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                Text(
+                    "techgenius1/tvOS-Launcher (Android 7.0+) — giao diện kiểu Apple TV cho Android Box.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            if (connectedHost == null) {
+                                onToast("Hãy kết nối Box trước khi đặt Launcher")
+                            } else {
+                                scope.launch {
+                                    taskDone = false
+                                    taskLabel = "Đang kích hoạt tvOS Launcher…"
+                                    taskProgress = 0.4f
+                                    delay(160)
+                                    val res = onRunCommandResult("cmd package set-home-activity com.techgenius.tvoslauncher/.MainActivity; input keyevent 3")
+                                    if (res.isSuccess) {
+                                        onToast("Đã đặt tvOS Launcher mặc định")
+                                        finishTask("Đã đặt tvOS Launcher mặc định", 1200L)
+                                        scanLaunchers()
+                                    } else {
+                                        taskLabel = null
+                                        onToast("Lỗi: ${res.exceptionOrNull()?.message}")
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Đặt tvOS mặc định") }
+                    OutlinedButton(
+                        onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/techgenius1/tvOS-Launcher/releases/latest"))
+                            context.startActivity(intent)
+                        }
+                    ) { Text("Tải APK") }
+                }
+            }
+        }
+
+        item {
+            GlassCard {
+                Text("CleanYourTV (Dọn rác Android Box)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Text("Dọn cache ứng dụng và tối ưu bộ nhớ Box qua ADB.", fontSize = 12.sp, color = palette.textSecondary)
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        if (connectedHost != null) {
+                            scope.launch {
+                                taskDone = false
+                                taskLabel = "Đang dọn bộ nhớ đệm (cache)…"
+                                taskProgress = 0.35f
+                                onRunCommandResult("pm trim-caches 999G")
+                                taskLabel = "Đang giải phóng RAM chạy ngầm…"
+                                taskProgress = 0.78f
+                                val res = onRunCommandResult("am kill-all")
+                                if (res.isSuccess) {
+                                    onToast("Đã dọn cache & giải phóng RAM")
+                                    finishTask("CleanYourTV hoàn tất!", 1300L)
+                                } else {
+                                    taskLabel = null
+                                    onToast("Lỗi: ${res.exceptionOrNull()?.message}")
+                                }
+                            }
+                        } else onToast("Hãy kết nối Box trước")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Dọn cache & giải phóng RAM") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InstallTab(
+    boxStore: BoxStore,
+    firebaseSync: FirebaseTeamSync,
+    locationService: LocationService,
+    adbClient: DirectADBClient,
+    connectedHost: String?,
+    installations: List<BoxInstallation>,
+    history: List<InstallationHistoryEntry>,
+    displayName: String,
+    onDataChanged: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val context = LocalContext.current
+    var subTab by remember { mutableIntStateOf(0) } // 0: Lắp đặt mới | 1: Danh sách | 2: Nhóm
+    val unseenCount by firebaseSync.unseenRemoteCount.collectAsState()
+
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 6.dp)) {
+        // Segmented Capsule Switcher (iOS Liquid Glass)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            color = palette.inputBg,
+            border = BorderStroke(1.dp, palette.border)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val listLabel = if (unseenCount > 0) "Danh sách (${installations.size}) • +$unseenCount" else "Danh sách (${installations.size})"
+                listOf("Lắp mới", listLabel, "Nhóm").forEachIndexed { idx, label ->
+                    val selected = subTab == idx
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                subTab = idx
+                                if (idx == 1) firebaseSync.clearUnseenRemote()
+                            },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) palette.accent else Color.Transparent
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) Color.White else palette.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        when (subTab) {
+            0 -> InstallNewForm(
+                context = context,
+                boxStore = boxStore,
+                locationService = locationService,
+                adbClient = adbClient,
+                connectedHost = connectedHost,
+                displayName = displayName,
+                onSaved = {
+                    onDataChanged()
+                    onToast("Đã lưu bản lắp đặt mới")
+                },
+                onToast = onToast
+            )
+
+            1 -> InstallListView(
+                boxStore = boxStore,
+                installations = installations,
+                history = history,
+                displayName = displayName,
+                onDataChanged = onDataChanged,
+                onToast = onToast
+            )
+
+            2 -> TeamGroupView(
+                context = context,
+                boxStore = boxStore,
+                firebaseSync = firebaseSync,
+                installations = installations,
+                history = history,
+                onToast = onToast
+            )
+        }
+    }
+}
+
+@Composable
+private fun InstallNewForm(
+    context: Context,
+    boxStore: BoxStore,
+    locationService: LocationService,
+    adbClient: DirectADBClient,
+    connectedHost: String?,
+    displayName: String,
+    onSaved: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+
+    var address by remember { mutableStateOf("") }
+    var lat by remember { mutableStateOf<Double?>(null) }
+    var lon by remember { mutableStateOf<Double?>(null) }
+    var gpsAccuracy by remember { mutableStateOf<Float?>(null) }
+    var gpsLoading by remember { mutableStateOf(false) }
+    var gpsStatusMsg by remember { mutableStateOf("Đang chuẩn bị lấy vị trí GPS…") }
+    var hasLocPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var room by remember { mutableStateOf("") }
+    var mac by remember { mutableStateOf("") }
+    var selectedService by remember { mutableStateOf(BoxServiceType.INTERNATIONAL) }
+    var email by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var showLiveScanner by remember { mutableStateOf(false) }
+    var photoUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var previewPhotoRef by remember { mutableStateOf<String?>(null) }
+
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null && photoUris.size < 2) {
+            scope.launch {
+                val savedPath = withContext(Dispatchers.IO) {
+                    copyPhotoToInternalStorage(context, uri)
+                }
+                if (savedPath != null) {
+                    photoUris = photoUris + savedPath
+                    onToast("Đã đính kèm ảnh (${photoUris.size}/2)")
+                } else {
+                    onToast("Không lưu được ảnh đính kèm")
+                }
+            }
+        }
+    }
+
+    val isDup = remember(mac) { boxStore.isDuplicateMac(mac) }
+
+    fun fetchGpsAddress(forceFresh: Boolean = true, silent: Boolean = false) {
+        if (!locationService.isLocationEnabled()) {
+            gpsStatusMsg = "GPS đang tắt — hãy bật Vị trí trong Cài đặt máy"
+            if (!silent) onToast("Vui lòng bật Vị trí (GPS) trong Cài đặt điện thoại")
+            return
+        }
+        scope.launch {
+            gpsLoading = true
+            gpsStatusMsg = "Đang dò GPS vệ tinh lấy số nhà / ngõ ngách…"
+            val res = locationService.getCurrentAddress(forceFresh = forceFresh)
+            gpsLoading = false
+            if (res != null) {
+                lat = res.latitude
+                lon = res.longitude
+                gpsAccuracy = res.accuracyMeters
+                if (!res.addressText.isNullOrBlank()) {
+                    address = res.addressText
+                    gpsStatusMsg = "Đã chốt vị trí chi tiết"
+                    if (!silent) onToast("Đã cập nhật địa chỉ GPS chi tiết")
+                } else {
+                    gpsStatusMsg = "Đã lưu toạ độ — chưa giải mã được tên đường"
+                    if (!silent) onToast("Đã lưu toạ độ (${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)})")
+                }
+            } else {
+                gpsStatusMsg = "Chưa bắt được tín hiệu GPS — bấm Làm mới khi ở gần cửa sổ/ngoài trời"
+                if (!silent) onToast("Không lấy được GPS — hãy thử lại")
+            }
+        }
+    }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        val ok = granted.values.any { it }
+        hasLocPerm = ok
+        if (ok) {
+            fetchGpsAddress(forceFresh = true, silent = false)
+        } else {
+            gpsStatusMsg = "Chưa cấp quyền Vị trí — bấm Cấp quyền để tự động lấy GPS"
+            onToast("Bạn chưa cấp quyền Vị trí cho ứng dụng")
+        }
+    }
+
+    // Tự động lấy GPS ngay khi mở form Lắp đặt mới
+    LaunchedEffect(Unit) {
+        if (hasLocPerm && locationService.isLocationEnabled()) {
+            fetchGpsAddress(forceFresh = true, silent = true)
+        } else if (!hasLocPerm) {
+            gpsStatusMsg = "Chưa cấp quyền Vị trí — chạm Cấp quyền GPS để tự động điền"
+        } else {
+            gpsStatusMsg = "GPS đang tắt — hãy bật Vị trí để tự động điền"
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // 1. Live GPS Card (auto-fetch + mini map preview)
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    gpsLoading -> palette.accent
+                                    lat != null -> palette.success
+                                    else -> palette.warning
+                                }
+                            )
+                    )
+                    Text("Vị trí GPS tự động", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                }
+                if (hasLocPerm) {
+                    TextButton(
+                        onClick = { fetchGpsAddress(forceFresh = true, silent = false) },
+                        enabled = !gpsLoading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        if (gpsLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.MyLocation, contentDescription = null, modifier = Modifier.size(15.dp))
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (gpsLoading) "Đang dò…" else "Làm mới", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    Button(
+                        onClick = { permLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) },
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Cấp quyền GPS", fontSize = 11.sp)
+                    }
+                }
+            }
+
+            val accLabel = gpsAccuracy?.let { acc ->
+                when {
+                    acc <= 15f -> "±${acc.toInt()}m • Rất chính xác"
+                    acc <= 35f -> "±${acc.toInt()}m • Chính xác tốt"
+                    else -> "±${acc.toInt()}m • Tương đối"
+                }
+            }
+            Text(
+                text = listOfNotNull(gpsStatusMsg, accLabel).joinToString("  •  "),
+                fontSize = 11.sp,
+                color = if (lat != null) palette.success else palette.textSecondary
+            )
+
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = address,
+                onValueChange = { address = it },
+                label = { Text("Địa chỉ lắp đặt (số nhà, ngõ, đường) *") },
+                leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp)) },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 3
+            )
+
+            if (lat != null && lon != null) {
+                Spacer(Modifier.height(8.dp))
+                val previewMarker = remember(lat, lon, address) {
+                    listOf(
+                        DtsMapMarker(
+                            id = "current_install",
+                            lat = lat!!,
+                            lon = lon!!,
+                            title = "Vị trí lắp đặt hiện tại",
+                            subtitle = address.ifBlank { String.format(Locale.US, "%.5f, %.5f", lat, lon) },
+                            badge = accLabel ?: "GPS",
+                            colorHex = "#1877F2"
+                        )
+                    )
+                }
+                EmbeddedInteractiveMap(
+                    markers = previewMarker,
+                    defaultLat = lat!!,
+                    defaultLon = lon!!,
+                    defaultZoom = 17,
+                    onOpenDirections = { dLat, dLon ->
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=$dLat,$dLon")))
+                    },
+                    modifier = Modifier.fillMaxWidth().height(155.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Toạ độ: ${String.format(Locale.US, "%.6f, %.6f", lat, lon)}",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    color = palette.textSecondary
+                )
+            }
+        }
+
+        // 2. Box & MAC Card
+        GlassCard {
+            Text("Thiết bị Box & MAC", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = mac,
+                onValueChange = { mac = it },
+                label = { Text("Địa chỉ MAC *") },
+                placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                leadingIcon = { Icon(Icons.Default.Router, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                isError = isDup,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (isDup) {
+                Spacer(Modifier.height(4.dp))
+                StatusChip(label = "Cảnh báo: MAC này đã có trong danh sách đang chạy!", color = palette.danger)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = { showLiveScanner = true },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Quét QR/MAC", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (connectedHost == null) {
+                            onToast("Chưa kết nối ADB với TV Box")
+                        } else {
+                            scope.launch {
+                                runCatching {
+                                    val fetchedMac = adbClient.shell("cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address").trim()
+                                    val model = adbClient.shell("getprop ro.product.model").trim()
+                                    val ver = adbClient.shell("getprop ro.build.version.release").trim()
+                                    if (fetchedMac.contains(":")) mac = fetchedMac.uppercase()
+                                    val info = listOfNotNull(model.takeIf { it.isNotBlank() }, ver.takeIf { it.isNotBlank() }?.let { "Android $it" }).joinToString(" • ")
+                                    if (info.isNotBlank() && !note.contains(info)) {
+                                        note = if (note.isBlank()) info else "$note | $info"
+                                    }
+                                    onToast("Đã lấy MAC từ Box: ${fetchedMac.uppercase()}")
+                                }.onFailure { onToast("Không đọc được từ Box: ${it.message}") }
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Lấy từ Box", fontSize = 12.sp)
+                }
+            }
+        }
+
+        // 3. Service Picker Card
+        GlassCard {
+            Text("Gói dịch vụ", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BoxServiceType.entries.chunked(2).forEach { pair ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        pair.forEach { svc ->
+                            val selected = selectedService == svc
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { selectedService = svc },
+                                color = if (selected) palette.accent else palette.inputBg,
+                                border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (selected) Icons.Default.CheckCircle else Icons.Default.Tv,
+                                        contentDescription = null,
+                                        tint = if (selected) Color.White else palette.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = svc.label,
+                                        color = if (selected) Color.White else palette.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Customer Details & Photos Card
+        GlassCard {
+            Text("Chi tiết & Ảnh nghiệm thu", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = room,
+                    onValueChange = { room = it },
+                    label = { Text("Số phòng") },
+                    singleLine = true,
+                    modifier = Modifier.weight(0.42f)
+                )
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it },
+                    label = { Text("Email khách") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.weight(0.58f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                label = { Text("Ghi chú kỹ thuật") },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 3
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("Khách hẹn lắp lại", "Dây HDMI lỗi", "Nguồn yếu", "Mạng chập chờn").forEach { tag ->
+                    AssistChip(
+                        onClick = {
+                            note = if (note.isBlank()) tag else if (note.contains(tag)) note else "$note, $tag"
+                        },
+                        label = { Text(tag, fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Hình ảnh nghiệm thu (${photoUris.size}/2)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.textPrimary)
+                if (photoUris.isNotEmpty()) {
+                    TextButton(onClick = { photoUris = emptyList() }) {
+                        Text("Xoá hết", fontSize = 11.5.sp, color = palette.danger)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                photoUris.forEach { ref ->
+                    val thumb = remember(ref) { loadBitmapFromRef(context, ref, maxDim = 320) }
+                    Box(
+                        modifier = Modifier
+                            .size(86.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.inputBg)
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .clickable { previewPhotoRef = ref }
+                    ) {
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb.asImageBitmap(),
+                                contentDescription = "Xem ảnh",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(Icons.Default.BrokenImage, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.align(Alignment.Center))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.7f))
+                                .clickable { photoUris = photoUris.filterNot { it == ref } },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Xoá ảnh", tint = Color.White, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                }
+                if (photoUris.size < 2) {
+                    Surface(
+                        modifier = Modifier
+                            .size(86.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { photoPicker.launch("image/*") },
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.accentSoft,
+                        border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.4f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.AddAPhoto, contentDescription = null, tint = palette.accent, modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Text("Thêm ảnh", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Save CTA
+        Button(
+            onClick = {
+                val normMac = boxStore.normalizeMac(mac)
+                if (address.isBlank() || normMac.isBlank()) {
+                    onToast("Vui lòng nhập đầy đủ Địa chỉ và MAC")
+                    return@Button
+                }
+                boxStore.addInstallation(
+                    BoxInstallation(
+                        actionType = InstallationActionType.NEW_INSTALL,
+                        address = address.trim(),
+                        macAddress = normMac,
+                        service = selectedService,
+                        room = room.trim().ifBlank { null },
+                        email = email.trim().ifBlank { null },
+                        note = note.trim().ifBlank { null },
+                        latitude = lat,
+                        longitude = lon,
+                        photoUris = photoUris.takeIf { it.isNotEmpty() }
+                    ),
+                    updatedBy = displayName
+                )
+                room = ""
+                mac = ""
+                email = ""
+                note = ""
+                photoUris = emptyList()
+                onSaved()
+            },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Lưu bản lắp đặt", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(10.dp))
+    }
+
+    previewPhotoRef?.let { ref ->
+        PhotoViewerDialog(photoRef = ref, onDismiss = { previewPhotoRef = null })
+    }
+    if (showLiveScanner) {
+        LiveMACScannerDialog(
+            onDetected = { scanned ->
+                mac = scanned
+                showLiveScanner = false
+                onToast("Đã nhận diện MAC: $scanned")
+            },
+            onDismiss = { showLiveScanner = false }
+        )
+    }
+}
+
+@Composable
+private fun InstallListView(
+    boxStore: BoxStore,
+    installations: List<BoxInstallation>,
+    history: List<InstallationHistoryEntry>,
+    displayName: String,
+    onDataChanged: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val context = LocalContext.current
+    var filterIdx by remember { mutableIntStateOf(0) } // 0..3 services, 4 = Đã thu hồi
+    var searchQuery by remember { mutableStateOf("") }
+    var dateFilterIdx by remember { mutableIntStateOf(0) } // 0: Tất cả, 1: Hôm nay, 2: 7 ngày, 3: 30 ngày
+    var actionTarget by remember { mutableStateOf<BoxInstallation?>(null) }
+    var editTarget by remember { mutableStateOf<BoxInstallation?>(null) }
+    var showHistory by remember { mutableStateOf(false) }
+    var previewPhotoRef by remember { mutableStateOf<String?>(null) }
+
+    val nowMs = System.currentTimeMillis()
+    val filteredByDate = installations.filter { item ->
+        when (dateFilterIdx) {
+            1 -> nowMs - item.installedAt <= 86_400_000L
+            2 -> nowMs - item.installedAt <= 7 * 86_400_000L
+            3 -> nowMs - item.installedAt <= 30 * 86_400_000L
+            else -> true
+        }
+    }.filter { item ->
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) true
+        else item.macAddress.lowercase().contains(q) ||
+            item.address.lowercase().contains(q) ||
+            item.room.orEmpty().lowercase().contains(q) ||
+            item.email.orEmpty().lowercase().contains(q) ||
+            item.note.orEmpty().lowercase().contains(q)
+    }
+
+    val qte = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.INTERNATIONAL }
+    val nhat = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.JAPANESE }
+    val newhome = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.NEWHOME }
+    val sakura = filteredByDate.filter { it.actionType != InstallationActionType.RETRIEVE && it.service == BoxServiceType.SAKURA }
+    val retrieved = filteredByDate.filter { it.actionType == InstallationActionType.RETRIEVE }
+
+    val currentList = when (filterIdx) {
+        0 -> qte
+        1 -> nhat
+        2 -> newhome
+        3 -> sakura
+        else -> retrieved
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("Tìm MAC, địa chỉ, phòng, email, ghi chú…", fontSize = 12.sp) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("Tất cả", "Hôm nay", "7 ngày", "30 ngày").forEachIndexed { idx, lbl ->
+                FilterChip(selected = dateFilterIdx == idx, onClick = { dateFilterIdx = idx }, label = { Text(lbl, fontSize = 11.sp) })
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            listOf(
+                "Quốc tế (${qte.size})",
+                "Nhật (${nhat.size})",
+                "Newhome (${newhome.size})",
+                "Sakura (${sakura.size})",
+                "Đã thu hồi (${retrieved.size})"
+            ).forEachIndexed { i, title ->
+                FilterChip(selected = filterIdx == i, onClick = { filterIdx = i }, label = { Text(title, fontSize = 11.sp) })
+            }
+            AssistChip(onClick = { showHistory = true }, label = { Text("Nhật ký (${history.size})", fontSize = 11.sp) })
+        }
+        Spacer(Modifier.height(6.dp))
+
+        if (currentList.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("Chưa có dữ liệu trong mục này", color = palette.textSecondary, fontSize = 13.sp)
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(currentList, key = { it.id }) { item ->
+                    val firstPhoto = item.photoUris?.firstOrNull()
+                    val firstThumb = remember(firstPhoto) { firstPhoto?.let { loadBitmapFromRef(context, it, maxDim = 220) } }
+                    GlassCard(modifier = Modifier.clickable { actionTarget = item }) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            if (firstThumb != null) {
+                                Image(
+                                    bitmap = firstThumb.asImageBitmap(),
+                                    contentDescription = "Ảnh lắp đặt",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(62.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { previewPhotoRef = firstPhoto }
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(item.macAddress, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = palette.accent, fontSize = 14.sp)
+                                    StatusChip(
+                                        label = item.actionType.label,
+                                        color = if (item.actionType == InstallationActionType.RETRIEVE) palette.danger else palette.success
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Icon(Icons.Default.LocationOn, contentDescription = null, tint = palette.warning, modifier = Modifier.size(14.dp).padding(top = 1.dp))
+                                    Text(item.address, fontSize = 12.5.sp, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                val meta = listOfNotNull(
+                                    item.service.shortLabel,
+                                    item.room?.let { "Phòng $it" },
+                                    item.email
+                                ).joinToString(" • ")
+                                Text(meta, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        val count = item.photoUris?.size ?: 0
+                        if (count > 0 || item.hasLocation) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (count > 0) StatusChip(label = "$count ảnh", color = palette.accent)
+                                if (item.hasLocation) {
+                                    AssistChip(
+                                        onClick = {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=${item.latitude},${item.longitude}")))
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                        label = { Text("Chỉ đường", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    actionTarget?.let { target ->
+        val isRetrieved = target.actionType == InstallationActionType.RETRIEVE
+        AlertDialog(
+            onDismissRequest = { actionTarget = null },
+            title = { Text(target.macAddress, fontFamily = FontFamily.Monospace) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val targetPhotos = target.photoUris.orEmpty()
+                    if (targetPhotos.isNotEmpty()) {
+                        Text("Ảnh đính kèm (${targetPhotos.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            targetPhotos.forEach { ref ->
+                                val thumb = remember(ref) { loadBitmapFromRef(context, ref, maxDim = 320) }
+                                Box(
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(palette.inputBg)
+                                        .clickable { previewPhotoRef = ref }
+                                ) {
+                                    if (thumb != null) {
+                                        Image(bitmap = thumb.asImageBitmap(), contentDescription = "Xem ảnh", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    } else {
+                                        Icon(Icons.Default.BrokenImage, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.align(Alignment.Center))
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    TextButton(onClick = { editTarget = target; actionTarget = null }, modifier = Modifier.fillMaxWidth()) { Text("Sửa thông tin") }
+                    if (!isRetrieved) {
+                        BoxServiceType.entries.filter { it != target.service }.forEach { newSvc ->
+                            TextButton(onClick = {
+                                boxStore.updateInstallation(
+                                    target.copy(actionType = InstallationActionType.SWITCH_SERVICE, previousService = target.service, service = newSvc),
+                                    summary = "Chuyển dịch vụ ${target.service.shortLabel} → ${newSvc.shortLabel}",
+                                    updatedBy = displayName
+                                )
+                                onDataChanged()
+                                onToast("Đã chuyển sang ${newSvc.shortLabel}")
+                                actionTarget = null
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Đổi sang ${newSvc.shortLabel}") }
+                        }
+                        TextButton(onClick = {
+                            boxStore.updateInstallation(target.copy(actionType = InstallationActionType.RETRIEVE), summary = "Thu hồi box", updatedBy = displayName)
+                            onDataChanged()
+                            onToast("Đã chuyển sang mục Đã thu hồi")
+                            actionTarget = null
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Thu hồi box", color = palette.warning) }
+                    } else {
+                        Text("Box đã thu hồi — đã khoá đổi dịch vụ & thay thế box lỗi.", fontSize = 12.sp, color = palette.warning)
+                    }
+                    if (target.hasLocation) {
+                        TextButton(onClick = {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=${target.latitude},${target.longitude}")))
+                            actionTarget = null
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Mở vị trí trên Google Maps") }
+                    }
+                    TextButton(onClick = {
+                        boxStore.deleteInstallation(target.id, displayName)
+                        onDataChanged()
+                        onToast("Đã xoá bản lắp đặt")
+                        actionTarget = null
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Xoá", color = palette.danger) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { actionTarget = null }) { Text("Đóng") } }
+        )
+    }
+    previewPhotoRef?.let { ref ->
+        PhotoViewerDialog(photoRef = ref, onDismiss = { previewPhotoRef = null })
+    }
+
+    editTarget?.let { target ->
+        var mac by remember { mutableStateOf(target.macAddress) }
+        var addr by remember { mutableStateOf(target.address) }
+        var room by remember { mutableStateOf(target.room.orEmpty()) }
+        var email by remember { mutableStateOf(target.email.orEmpty()) }
+        var note by remember { mutableStateOf(target.note.orEmpty()) }
+        var showEditLiveScan by remember { mutableStateOf(false) }
+        val isDup = remember(mac) { boxStore.isDuplicateMac(mac, excludeId = target.id) }
+        if (showEditLiveScan) {
+            LiveMACScannerDialog(
+                onDetected = { scanned -> mac = scanned; showEditLiveScan = false },
+                onDismiss = { showEditLiveScan = false }
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { editTarget = null },
+            title = { Text("Chỉnh sửa thông tin Box") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(value = mac, onValueChange = { mac = it }, label = { Text("MAC") }, singleLine = true, isError = isDup, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { showEditLiveScan = true }) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = "Quét MAC", tint = palette.accent)
+                        }
+                    }
+                    if (isDup) Text("MAC trùng với box khác!", fontSize = 11.sp, color = palette.danger)
+                    OutlinedTextField(value = addr, onValueChange = { addr = it }, label = { Text("Địa chỉ") })
+                    OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text("Phòng") }, singleLine = true)
+                    OutlinedTextField(value = email, onValueChange = { email = it }, label = { Text("Email") }, singleLine = true)
+                    OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text("Ghi chú") })
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val newMac = boxStore.normalizeMac(mac)
+                    boxStore.updateInstallation(
+                        target.copy(
+                            macAddress = newMac,
+                            oldMacAddress = if (newMac != target.macAddress) target.macAddress else target.oldMacAddress,
+                            address = addr.trim(),
+                            room = room.trim().ifBlank { null },
+                            email = email.trim().ifBlank { null },
+                            note = note.trim().ifBlank { null }
+                        ),
+                        summary = "Cập nhật thông tin",
+                        updatedBy = displayName
+                    )
+                    onDataChanged()
+                    onToast("Đã cập nhật")
+                    editTarget = null
+                }) { Text("Lưu") }
+            },
+            dismissButton = { TextButton(onClick = { editTarget = null }) { Text("Huỷ") } }
+        )
+    }
+
+    if (showHistory) {
+        val fmt = remember { SimpleDateFormat("dd/MM HH:mm:ss", Locale("vi", "VN")) }
+        AlertDialog(
+            onDismissRequest = { showHistory = false },
+            title = { Text("Nhật ký thay đổi (${history.size})") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(history, key = { it.id }) { h ->
+                        Column {
+                            Text("${fmt.format(Date(h.timestamp))} • ${h.updatedBy ?: "Ẩn danh"}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.accent)
+                            Text("${h.macAddress}: ${h.summary}", fontSize = 12.sp, color = palette.textPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showHistory = false }) { Text("Đóng") } }
+        )
+    }
+}
+
+@Composable
+private fun TeamGroupView(
+    context: Context,
+    boxStore: BoxStore,
+    firebaseSync: FirebaseTeamSync,
+    installations: List<BoxInstallation>,
+    history: List<InstallationHistoryEntry>,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+
+    val teamCode by firebaseSync.teamCode.collectAsState()
+    val teamName by firebaseSync.teamName.collectAsState()
+    val isOwner by firebaseSync.isOwner.collectAsState()
+    val adminPin by firebaseSync.adminPin.collectAsState()
+    val ownedTeams by firebaseSync.ownedTeams.collectAsState()
+    val members by firebaseSync.members.collectAsState()
+    val isSyncing by firebaseSync.isSyncing.collectAsState()
+    val pendingQueue by firebaseSync.pendingQueueCount.collectAsState()
+    var kickTarget by remember { mutableStateOf<TeamMember?>(null) }
+    var transferTarget by remember { mutableStateOf<TeamMember?>(null) }
+    val lastSyncText by firebaseSync.lastSyncText.collectAsState()
+    val lastError by firebaseSync.lastError.collectAsState()
+
+    var newTeamName by remember { mutableStateOf("") }
+    var joinCode by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (teamCode.isNotBlank()) {
+            GlassCard {
+                Text("Nhóm đang hoạt động", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(teamName, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = palette.accent)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Mã nhóm: $teamCode", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    TextButton(onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("DTS Team Code", teamCode))
+                        onToast("Đã sao chép mã nhóm $teamCode")
+                    }) { Text("Sao chép") }
+                }
+                if (isOwner && adminPin.isNotBlank()) {
+                    Text("PIN Trưởng nhóm: $adminPin", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = palette.warning)
+                }
+                Text(lastSyncText, fontSize = 12.sp, color = palette.textSecondary)
+                if (pendingQueue > 0) {
+                    Text("Đang chờ đẩy lên Cloud: $pendingQueue thay đổi (Offline Queue)", fontSize = 11.sp, color = palette.warning, fontWeight = FontWeight.SemiBold)
+                }
+                if (!lastError.isNullOrBlank()) {
+                    Text(lastError.orEmpty(), fontSize = 11.sp, color = palette.danger)
+                }
+                Spacer(Modifier.height(8.dp))
+                if (isOwner) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                firebaseSync.rotateTeamCode(installations, history)
+                                    .onSuccess { onToast(it) }
+                                    .onFailure { onToast(it.message ?: "Lỗi đổi mã") }
+                            }
+                        },
+                        enabled = !isSyncing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Đổi mã mời 6 số (thu hồi mã cũ)", fontSize = 12.sp) }
+                    Spacer(Modifier.height(6.dp))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                firebaseSync.syncNow(
+                                    getLocalInstallations = { boxStore.installations.value },
+                                    getLocalHistory = { boxStore.history.value },
+                                    onMergeRemote = { remote ->
+                                        withContext(Dispatchers.Main) {
+                                            boxStore.mergeFromCloud(remote.installations, remote.history)
+                                        }
+                                    }
+                                ).onSuccess { onToast(it) }
+                                    .onFailure { onToast(it.message ?: "Lỗi đồng bộ Firebase") }
+                            }
+                        },
+                        enabled = !isSyncing,
+                        modifier = Modifier.weight(1f)
+                    ) { Text(if (isSyncing) "Đang đồng bộ..." else "Đồng bộ ngay") }
+                    OutlinedButton(onClick = { firebaseSync.leaveTeam() }) { Text("Rời nhóm") }
+                }
+            }
+        }
+
+        if (teamCode.isNotBlank()) {
+            GlassCard {
+                Text("Thành viên nhóm (${members.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                if (members.isEmpty()) {
+                    Text("Chưa tải được danh sách thành viên — hãy bấm Đồng bộ ngay.", fontSize = 12.sp, color = palette.textSecondary)
+                } else {
+                    members.forEach { m ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = m.displayName + if (m.uid == firebaseSync.currentUid) " (Bạn)" else "",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "${if (m.isOwner) "Trưởng nhóm" else "Thành viên"} • ${firebaseSync.formatLastActive(m.lastActiveAt)}",
+                                    fontSize = 11.sp,
+                                    color = if (m.isOwner) palette.warning else palette.accent
+                                )
+                            }
+                            if (isOwner && !m.isOwner && m.uid != firebaseSync.currentUid) {
+                                Row {
+                                    TextButton(onClick = { transferTarget = m }) {
+                                        Text("Trao quyền", color = palette.accent, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = { kickTarget = m }) {
+                                        Text("Kích", color = palette.danger, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        transferTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { transferTarget = null },
+                title = { Text("Chuyển quyền Trưởng nhóm") },
+                text = { Text("Chuyển quyền Trưởng nhóm cho \"${target.displayName}\"? Bạn sẽ trở thành Thành viên.") },
+                confirmButton = {
+                    Button(onClick = {
+                        scope.launch {
+                            firebaseSync.transferOwnership(target, installations, history)
+                                .onSuccess { onToast(it) }
+                                .onFailure { onToast(it.message ?: "Lỗi chuyển quyền") }
+                            transferTarget = null
+                        }
+                    }) { Text("Xác nhận") }
+                },
+                dismissButton = { TextButton(onClick = { transferTarget = null }) { Text("Huỷ") } }
+            )
+        }
+
+        kickTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { kickTarget = null },
+                title = { Text("Kích thành viên") },
+                text = { Text("Bạn có chắc muốn mời \"${target.displayName}\" ra khỏi nhóm? Người này sẽ tự động rời nhóm trong vài giây.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                firebaseSync.kickMember(target, installations, history)
+                                    .onSuccess { onToast(it) }
+                                    .onFailure { onToast(it.message ?: "Lỗi kích thành viên") }
+                                kickTarget = null
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger)
+                    ) { Text("Kích ra") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { kickTarget = null }) { Text("Huỷ") }
+                }
+            )
+        }
+
+        if (!lastError.isNullOrBlank() && teamCode.isBlank()) {
+            GlassCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = palette.danger, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = lastError.orEmpty(),
+                        fontSize = 12.sp,
+                        color = palette.danger,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Vào nhóm bằng mã 6 chữ số", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                StatusChip(
+                    label = if (firebaseSync.isOnline()) "Cloud: ${firebaseSync.effectiveProjectId}" else "Offline",
+                    color = if (firebaseSync.isOnline()) palette.success else palette.warning
+                )
+            }
+            if (teamCode.isNotBlank()) {
+                Text("Bạn đang ở nhóm $teamCode — hãy rời nhóm trước khi vào nhóm khác.", fontSize = 12.sp, color = palette.warning)
+            } else {
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = joinCode,
+                    onValueChange = { joinCode = it.filter(Char::isDigit).take(6) },
+                    label = { Text("Mã 6 số") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        scope.launch {
+                            firebaseSync.joinTeam(joinCode)
+                                .onSuccess { payload ->
+                                    boxStore.mergeFromCloud(payload.installations, payload.history)
+                                    joinCode = ""
+                                    // Đẩy lại danh sách đã gộp lên Cloud để cập nhật thành viên & dữ liệu
+                                    firebaseSync.pushChanges(boxStore.installations.value, boxStore.history.value)
+                                    onToast("Đã vào nhóm ${payload.teamName} (${payload.installations.size} box)")
+                                }
+                                .onFailure { onToast(it.message ?: "Lỗi vào nhóm") }
+                        }
+                    },
+                    enabled = joinCode.length == 6 && !isSyncing,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (isSyncing) "Đang kết nối..." else "Tham gia nhóm") }
+            }
+        }
+
+        GlassCard {
+            Text("Tạo nhóm mới (tạo được nhiều nhóm)", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = newTeamName,
+                onValueChange = { newTeamName = it },
+                label = { Text("Tên nhóm") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    scope.launch {
+                        firebaseSync.createTeam(newTeamName, installations, history)
+                            .onSuccess { info ->
+                                newTeamName = ""
+                                onToast("Đã tạo nhóm ${info.name} (Mã: ${info.code})")
+                            }
+                            .onFailure { onToast(it.message ?: "Lỗi tạo nhóm") }
+                    }
+                },
+                enabled = !isSyncing,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Tạo nhóm mới") }
+        }
+
+        if (ownedTeams.isNotEmpty()) {
+            GlassCard {
+                Text("Các nhóm bạn đã tạo (${ownedTeams.size})", fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(6.dp))
+                ownedTeams.forEach { t ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { firebaseSync.switchToOwnedTeam(t) }
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(t.name, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text("Mã: ${t.code} • PIN: ${t.adminPin}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.textSecondary)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            StatusChip(label = if (t.code == teamCode) "Đang mở" else "Mở", color = palette.accent)
+                            if (t.code != teamCode) {
+                                IconButton(onClick = { firebaseSync.deleteOwnedTeam(t.code); onToast("Đã ẩn nhóm ${t.name}") }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Xoá nhóm", tint = palette.danger, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupTab(
+    context: Context,
+    boxStore: BoxStore,
+    boxes: List<AndroidBox>,
+    installations: List<BoxInstallation>,
+    history: List<InstallationHistoryEntry>,
+    onToast: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    val scope = rememberCoroutineScope()
+
+    var subTab by remember { mutableIntStateOf(0) } // 0: Báo cáo & Sao lưu | 1: Bản đồ
+    var exportRangeIdx by remember { mutableIntStateOf(0) } // 0..5
+    var showAdbPins by remember { mutableStateOf(true) }
+    var showInstallPins by remember { mutableStateOf(true) }
+
+    val rangeLabels = listOf("Tất cả", "Hôm nay", "7 ngày", "30 ngày", "90 ngày", "1 năm")
+
+    fun inRange(ts: Long): Boolean {
+        val diff = System.currentTimeMillis() - ts
+        return when (exportRangeIdx) {
+            1 -> diff <= 86_400_000L
+            2 -> diff <= 7L * 86_400_000L
+            3 -> diff <= 30L * 86_400_000L
+            4 -> diff <= 90L * 86_400_000L
+            5 -> diff <= 365L * 86_400_000L
+            else -> true
+        }
+    }
+
+    val filteredBoxes = boxes.filter { inRange(it.completedAt ?: it.lastSeen) }
+    val filteredInstallations = installations.filter { inRange(it.installedAt) }
+    val filteredHistory = history.filter { inRange(it.timestamp) }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                boxStore.importJson(raw).onSuccess { onToast(it) }.onFailure { onToast(it.message ?: "Lỗi đọc JSON") }
+            }
+        }
+    }
+
+    fun shareFile(file: File, mime: String) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Chia sẻ file DTS"))
+    }
+
+    val activeBoxes = installations.filter { it.actionType != InstallationActionType.RETRIEVE }
+    val retrievedCount = installations.count { it.actionType == InstallationActionType.RETRIEVE }
+    val todayCount = installations.count { System.currentTimeMillis() - it.installedAt <= 86_400_000L }
+    val weekCount = installations.count { System.currentTimeMillis() - it.installedAt <= 7L * 86_400_000L }
+    val memberStats = history.groupBy { it.updatedBy?.ifBlank { "Ẩn danh" } ?: "Ẩn danh" }
+        .map { (name, items) -> name to items.size }
+        .sortedByDescending { it.second }
+
+    val adbCompletedCount = boxes.count { it.isCompleted }
+    val adbMacCount = boxes.count { !it.macAddress.isNullOrBlank() }
+    val adbLocatedCount = boxes.count { it.hasLocation }
+    val installLocatedCount = installations.count { it.hasLocation }
+
+    fun buildShiftSummary(): String {
+        val dateStr = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN")).format(Date())
+        val bySvc = BoxServiceType.entries.joinToString("\n") { svc ->
+            "• ${svc.label}: ${activeBoxes.count { it.service == svc }}"
+        }
+        val byMem = memberStats.take(5).joinToString("\n") { (n, c) -> "• $n: $c thao tác" }
+        return buildString {
+            appendLine("BÁO CÁO CA LÀM VIỆC DTS ($dateStr)")
+            appendLine("- Hôm nay: $todayCount | 7 ngày: $weekCount | Tổng: ${installations.size}")
+            appendLine("- Đang chạy: ${activeBoxes.size} | Đã thu hồi: $retrievedCount")
+            appendLine("Theo dịch vụ:")
+            appendLine(bySvc)
+            if (byMem.isNotBlank()) {
+                appendLine("Theo thành viên:")
+                appendLine(byMem)
+            }
+        }.trim()
+    }
+
+    fun exportBoxesCsv() {
+        val df = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN"))
+        fun esc(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
+        val sb = StringBuilder("\uFEFF")
+        sb.appendLine("STT,Tên hiển thị,IP,Cổng,Địa chỉ MAC,Trạng thái,Ghi chú,Thời gian hoàn tất,Địa chỉ vị trí,Vĩ độ,Kinh độ,Link Google Maps")
+        filteredBoxes.forEachIndexed { idx, b ->
+            val mapUrl = if (b.hasLocation) "https://maps.google.com/?q=${b.latitude},${b.longitude}" else ""
+            val row = listOf(
+                (idx + 1).toString(),
+                b.displayTitle,
+                b.host,
+                b.port.toString(),
+                b.macAddress.orEmpty(),
+                if (b.isCompleted) "Đã làm xong" else "Chưa làm",
+                b.note.orEmpty(),
+                b.completedAt?.let { df.format(Date(it)) }.orEmpty(),
+                b.locationName.orEmpty(),
+                b.latitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty(),
+                b.longitude?.let { String.format(Locale.US, "%.6f", it) }.orEmpty(),
+                mapUrl
+            ).joinToString(",") { esc(it) }
+            sb.appendLine(row)
+        }
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val f = File(dir, "DTS_BaoCao_ADB_${System.currentTimeMillis()}.csv")
+        f.writeText(sb.toString(), Charsets.UTF_8)
+        shareFile(f, "text/csv")
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Dashboard thống kê nhanh & tổng kết ca (copy Zalo/Telegram) — giống iOS
+        GlassCard {
+            Text("Thống kê nhanh & Tổng kết ca", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(4.dp))
+            Text("Hôm nay: $todayCount • 7 ngày: $weekCount • Đã thu hồi: $retrievedCount", fontSize = 12.sp, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            BoxServiceType.entries.forEach { svc ->
+                val count = activeBoxes.count { it.service == svc }
+                val ratio = if (activeBoxes.isNotEmpty()) count.toFloat() / activeBoxes.size.toFloat() else 0f
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(svc.label, fontSize = 11.5.sp, color = palette.textPrimary)
+                    Text("$count", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = palette.accent)
+                }
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+            if (memberStats.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text("Hoạt động theo thành viên", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, color = palette.textPrimary)
+                memberStats.take(5).forEach { (name, count) ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(name, fontSize = 11.5.sp, color = palette.textSecondary)
+                        Text("$count thao tác", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("DTS Shift Summary", buildShiftSummary()))
+                        onToast("Đã sao chép tổng kết ca làm việc")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Copy tổng kết ca", fontSize = 12.sp) }
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, buildShiftSummary())
+                        }
+                        context.startActivity(Intent.createChooser(intent, "Gửi báo cáo ca"))
+                    },
+                    modifier = Modifier.weight(1f)
+                ) { Text("Gửi Zalo / Tele", fontSize = 12.sp) }
+            }
+        }
+
+        // 2 tab con giống iOS: Báo cáo & Sao lưu | Bản đồ
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("Báo cáo & Sao lưu", "Bản đồ (${adbLocatedCount + installLocatedCount})").forEachIndexed { idx, label ->
+                val active = subTab == idx
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { subTab = idx },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) palette.accent else palette.card,
+                    border = BorderStroke(1.dp, if (active) palette.accent else palette.border)
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (active) Color.White else palette.textSecondary,
+                        modifier = Modifier.padding(vertical = 9.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        if (subTab == 0) {
+            // ===== Tổng quan danh sách Box (4 ô KPI giống iOS) =====
+            GlassCard {
+                Text("Tổng quan danh sách Box", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BackupSummaryTile("Tổng", boxes.size.toString(), palette.accent, Modifier.weight(1f))
+                    BackupSummaryTile("Đã làm", adbCompletedCount.toString(), palette.success, Modifier.weight(1f))
+                    BackupSummaryTile("Có MAC", adbMacCount.toString(), palette.accent, Modifier.weight(1f))
+                    BackupSummaryTile("Có GPS", adbLocatedCount.toString(), palette.warning, Modifier.weight(1f))
+                }
+            }
+
+            // ===== Xuất báo cáo Excel (có bộ lọc ngày giống iOS) =====
+            GlassCard {
+                Text("Xuất báo cáo Excel (.xlsx / .csv)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rangeLabels.forEachIndexed { idx, lbl ->
+                        val active = exportRangeIdx == idx
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { exportRangeIdx = idx },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (active) palette.success else palette.inputBg
+                        ) {
+                            Text(
+                                text = lbl,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (active) Color.White else palette.textSecondary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Khoảng lọc hiện tại: ${filteredBoxes.size} Box ADB • ${filteredInstallations.size} Lắp đặt • ${filteredHistory.size} Nhật ký.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = { exportBoxesCsv() },
+                    enabled = filteredBoxes.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.success),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Xuất báo cáo Excel (${filteredBoxes.size} Box ADB)")
+                }
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val file = withContext(Dispatchers.IO) {
+                                XLSXExporter.export(context, filteredBoxes, filteredInstallations, filteredHistory)
+                            }
+                            shareFile(file, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                        }
+                    },
+                    enabled = filteredBoxes.isNotEmpty() || filteredInstallations.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Xuất gộp .xlsx (4 Sheet: ADB + Lắp đặt + Nhật ký + TK)", fontSize = 12.sp)
+                }
+            }
+
+            // ===== Sao lưu & Khôi phục JSON v4 =====
+            GlassCard {
+                Text("Sao lưu & khôi phục khi xoá app (JSON v4)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Text("Lưu file .json (gồm danh sách Box, MAC, GPS, trạng thái, ghi chú, macro, lắp đặt & nhật ký) — tương thích 2 chiều iOS ↔ Android.", fontSize = 12.sp, color = palette.textSecondary)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                            val f = File(dir, "DTS_Backup_${System.currentTimeMillis()}.json")
+                            f.writeText(boxStore.exportJson())
+                            shareFile(f, "application/json")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Sao lưu JSON") }
+                    OutlinedButton(
+                        onClick = { importLauncher.launch("application/json") },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Khôi phục") }
+                }
+            }
+        } else {
+            // ===== Tab con Bản đồ (giống iOS: tích lọc ADB / Lắp đặt + mở Google Maps) =====
+            val adbPins = if (showAdbPins) boxes.filter { it.hasLocation } else emptyList()
+            val instPins = if (showInstallPins) installations.filter { it.hasLocation } else emptyList()
+            val totalPins = adbPins.size + instPins.size
+
+            GlassCard {
+                Text("Bản đồ vị trí ($totalPins điểm)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = showAdbPins,
+                        onClick = { showAdbPins = !showAdbPins },
+                        label = { Text("ADB ($adbLocatedCount)", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = showInstallPins,
+                        onClick = { showInstallPins = !showInstallPins },
+                        label = { Text("Lắp đặt ($installLocatedCount)", fontSize = 12.sp) }
+                    )
+                }
+                if (totalPins == 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Chưa có điểm nào có toạ độ GPS. Khi lưu Lắp đặt có bấm nút lấy GPS, các điểm sẽ hiển thị tại đây.",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+
+            val mapMarkers = remember(instPins, adbPins) {
+                buildList {
+                    instPins.forEach { inst ->
+                        val ilat = inst.latitude ?: return@forEach
+                        val ilon = inst.longitude ?: return@forEach
+                        add(
+                            DtsMapMarker(
+                                id = "inst_${inst.id}",
+                                lat = ilat,
+                                lon = ilon,
+                                title = inst.macAddress,
+                                subtitle = listOfNotNull(inst.address, inst.room?.let { "Phòng $it" }).joinToString(" • "),
+                                badge = inst.service.shortLabel,
+                                colorHex = "#FF9500"
+                            )
+                        )
+                    }
+                    adbPins.forEach { box ->
+                        val blat = box.latitude ?: return@forEach
+                        val blon = box.longitude ?: return@forEach
+                        add(
+                            DtsMapMarker(
+                                id = "adb_${box.id}",
+                                lat = blat,
+                                lon = blon,
+                                title = box.displayTitle,
+                                subtitle = listOfNotNull(box.locationName, box.address).joinToString(" • "),
+                                badge = if (box.isCompleted) "ADB Đã làm" else "ADB",
+                                colorHex = "#31A24C"
+                            )
+                        )
+                    }
+                }
+            }
+            EmbeddedInteractiveMap(
+                markers = mapMarkers,
+                onOpenDirections = { dLat, dLon ->
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=$dLat,$dLon")))
+                },
+                modifier = Modifier.fillMaxWidth().height(340.dp)
+            )
+
+            instPins.forEach { inst ->
+                GlassCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(inst.macAddress, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.textPrimary)
+                        StatusChip(label = inst.service.shortLabel, color = palette.warning)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(inst.address, fontSize = 12.sp, color = palette.accent)
+                    if (!inst.room.isNullOrBlank()) Text("Phòng: ${inst.room}", fontSize = 11.5.sp, color = palette.textPrimary)
+                    Text(
+                        "GPS: ${String.format(Locale.US, "%.5f, %.5f", inst.latitude, inst.longitude)}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            val uri = Uri.parse("https://maps.google.com/?q=${inst.latitude},${inst.longitude}")
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.warning),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Chỉ đường Google Maps", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            adbPins.forEach { box ->
+                GlassCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(box.displayTitle, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.textPrimary)
+                        StatusChip(label = if (box.isCompleted) "Đã làm" else "Chưa làm", color = if (box.isCompleted) palette.success else palette.textSecondary)
+                    }
+                    Text(box.address, fontFamily = FontFamily.Monospace, fontSize = 11.5.sp, color = palette.textSecondary)
+                    if (!box.locationName.isNullOrBlank()) Text(box.locationName, fontSize = 12.sp, color = palette.accent)
+                    Text(
+                        "GPS: ${String.format(Locale.US, "%.5f, %.5f", box.latitude, box.longitude)}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            val uri = Uri.parse("https://maps.google.com/?q=${box.latitude},${box.longitude}")
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.success),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Chỉ đường Google Maps", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupSummaryTile(
+    title: String,
+    value: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalDtsPalette.current
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = color.copy(alpha = 0.12f)
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(value, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = color)
+            Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun AboutTab(
+    currentVersionName: String,
+    isCheckingUpdate: Boolean,
+    onCheckUpdateNow: () -> Unit,
+    displayName: String,
+    onSaveDisplayName: (String) -> Unit
+) {
+    val palette = LocalDtsPalette.current
+    var nameInput by remember(displayName) { mutableStateOf(displayName) }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Chỉ giữ icon + phiên bản + 1 nút cập nhật thủ công, ẩn toàn bộ cấu hình repo
+        GlassCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.accentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = "Cập nhật",
+                            tint = palette.accent,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Column {
+                        Text("DTS Android", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
+                        Text("v$currentVersionName", fontSize = 12.sp, color = palette.textSecondary)
+                    }
+                }
+                Button(
+                    onClick = onCheckUpdateNow,
+                    enabled = !isCheckingUpdate,
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                ) {
+                    if (isCheckingUpdate) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                    } else {
+                        Text("Cập nhật", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        GlassCard {
+            Text("Tên hiển thị", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+            Text("Tên này sẽ được gắn vào Nhật ký thay đổi khi làm việc nhóm.", fontSize = 12.sp, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = nameInput,
+                onValueChange = { nameInput = it },
+                singleLine = true,
+                label = { Text("Tên của bạn") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { onSaveDisplayName(nameInput) },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Lưu tên hiển thị") }
+        }
+
+        Text(
+            text = "DTS v$currentVersionName • © 2026 DTS@2026",
+            fontSize = 12.sp,
+            color = palette.textSecondary,
+            modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp)
+        )
+    }
+}

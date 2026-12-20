@@ -68,7 +68,9 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.unit.sp
+import com.dts.androidbox.ui.theme.LocalDtsPalette
 import androidx.core.content.FileProvider
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -513,6 +515,7 @@ fun WarehouseSectionCard(
     onInstallBox: (String) -> Unit,
     onToast: (String) -> Unit
 ) {
+    val palette = LocalDtsPalette.current
     val c = warehouseStore.counts()
     var filterStatus by remember { mutableStateOf<WarehouseStatus?>(null) }
     var search by remember { mutableStateOf("") }
@@ -530,11 +533,11 @@ fun WarehouseSectionCard(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         // KPI Summary
         Surface(
-            color = AuthCard,
+            color = palette.card,
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, AuthBorder, RoundedCornerShape(16.dp))
+                .border(1.dp, palette.border, RoundedCornerShape(16.dp))
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -543,12 +546,12 @@ fun WarehouseSectionCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("Kho Box", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text("Tự trừ kho khi lưu ca Lắp đặt mới", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        Text("Kho Box", color = palette.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text("Tự trừ kho khi lưu ca Lắp đặt mới", color = palette.textSecondary, fontSize = 11.sp)
                     }
                     Button(
                         onClick = { showImportDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = AuthGreen),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.success, contentColor = Color.White),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -559,8 +562,8 @@ fun WarehouseSectionCard(
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     KpiMini("Tổng", c.total, Color.White, Modifier.weight(1f))
-                    KpiMini("Trong kho", c.inStock, AuthGreen, Modifier.weight(1f))
-                    KpiMini("Mang đi", c.carried, AuthAmber, Modifier.weight(1f))
+                    KpiMini("Trong kho", c.inStock, palette.success, Modifier.weight(1f))
+                    KpiMini("Mang đi", c.carried, palette.warning, Modifier.weight(1f))
                     KpiMini("Đã lắp", c.installed, Color(0xFF38BDF8), Modifier.weight(1f))
                 }
 
@@ -587,7 +590,7 @@ fun WarehouseSectionCard(
         if (filtered.isEmpty()) {
             Text(
                 "Chưa có box nào trong kho khớp bộ lọc. Bấm \"Nhập kho\" để thêm MAC mới.",
-                color = Color(0xFF94A3B8),
+                color = palette.textSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(12.dp)
             )
@@ -660,8 +663,8 @@ fun WarehouseSectionCard(
 
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
-            containerColor = AuthCard,
-            titleContentColor = Color.White,
+            containerColor = palette.card,
+            titleContentColor = palette.textPrimary,
             title = {
                 Text(
                     if (importMode == 0) "Nhập box vào kho" else "Nhập số lượng lớn",
@@ -700,11 +703,12 @@ fun WarehouseSectionCard(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = { showScanner = true },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Quét", fontSize = 11.sp)
+                                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Quét", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = {
@@ -712,19 +716,21 @@ fun WarehouseSectionCard(
                                     pendingCameraUri = uri
                                     cameraLauncher.launch(uri)
                                 },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Chụp", fontSize = 11.sp)
+                                Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Chụp", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = { galleryLauncher.launch("image/*") },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Ảnh", fontSize = 11.sp)
+                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Ảnh", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                             }
                         }
                         if (ocrLoading) {
@@ -733,7 +739,7 @@ fun WarehouseSectionCard(
                     } else {
                         Text(
                             "Không cần nhập MAC ngay. Có thể gắn MAC sau khi xuất/lắp.",
-                            color = Color(0xFF94A3B8),
+                            color = palette.textSecondary,
                             fontSize = 11.5.sp
                         )
                         OutlinedTextField(
@@ -833,8 +839,8 @@ fun WarehouseSectionCard(
         }
         AlertDialog(
             onDismissRequest = { assignMacTarget = null },
-            containerColor = AuthCard,
-            titleContentColor = Color.White,
+            containerColor = palette.card,
+            titleContentColor = palette.textPrimary,
             title = { Text("Gắn MAC cho box", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -847,18 +853,18 @@ fun WarehouseSectionCard(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(onClick = { showScanner = true }, modifier = Modifier.weight(1f)) {
-                            Text("Quét", fontSize = 11.sp)
+                        OutlinedButton(onClick = { showScanner = true }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp), modifier = Modifier.weight(1f)) {
+                            Text("Quét", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(onClick = {
                             val u = createTempMacPhotoUri(context)
                             pendingUri = u
                             camLauncher.launch(u)
-                        }, modifier = Modifier.weight(1f)) {
-                            Text("Chụp", fontSize = 11.sp)
+                        }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp), modifier = Modifier.weight(1f)) {
+                            Text("Chụp", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                         }
-                        OutlinedButton(onClick = { galLauncher.launch("image/*") }, modifier = Modifier.weight(1f)) {
-                            Text("Ảnh", fontSize = 11.sp)
+                        OutlinedButton(onClick = { galLauncher.launch("image/*") }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp), modifier = Modifier.weight(1f)) {
+                            Text("Ảnh", fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -885,15 +891,16 @@ fun WarehouseSectionCard(
 
 @Composable
 private fun KpiMini(label: String, value: Int, color: Color, modifier: Modifier = Modifier) {
+    val palette = LocalDtsPalette.current
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF0F172A))
+            .background(palette.cardElevated)
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text("$value", color = color, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
-        Text(label, color = Color(0xFF94A3B8), fontSize = 10.sp)
+        Text(label, color = palette.textSecondary, fontSize = 10.sp)
     }
 }
 
@@ -907,18 +914,19 @@ private fun WarehouseBoxCard(
     onInstall: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val palette = LocalDtsPalette.current
     val statusColor = when (box.status) {
-        WarehouseStatus.IN_STOCK -> AuthGreen
-        WarehouseStatus.CARRIED -> AuthAmber
+        WarehouseStatus.IN_STOCK -> palette.success
+        WarehouseStatus.CARRIED -> palette.warning
         WarehouseStatus.INSTALLED -> Color(0xFF38BDF8)
-        WarehouseStatus.FAULTY -> AuthRed
+        WarehouseStatus.FAULTY -> palette.danger
     }
     Surface(
-        color = AuthCard,
+        color = palette.card,
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, AuthBorder, RoundedCornerShape(14.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
@@ -929,7 +937,7 @@ private fun WarehouseBoxCard(
                 Column(modifier = Modifier.weight(1f)) {
                     if (isPlaceholder) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Chưa gắn MAC", color = AuthAmber, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text("Chưa gắn MAC", color = palette.warning, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                             Text(
                                 "Gắn MAC",
                                 color = Color(0xFF60A5FA),
@@ -943,9 +951,9 @@ private fun WarehouseBoxCard(
                             )
                         }
                     } else {
-                        Text(box.mac, color = Color.White, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(box.mac, color = palette.textPrimary, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
-                    Text("${box.model} • ${box.source} • ${box.formattedTime()}", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
+                    Text("${box.model} • ${box.source} • ${box.formattedTime()}", color = palette.textSecondary, fontSize = 10.5.sp)
                 }
                 Text(
                     box.status.label,
@@ -959,7 +967,7 @@ private fun WarehouseBoxCard(
                 )
             }
             if (box.note.isNotBlank()) {
-                Text(box.note, color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                Text(box.note, color = palette.textSecondary, fontSize = 11.sp)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                 if (box.status == WarehouseStatus.IN_STOCK) {
@@ -980,7 +988,7 @@ private fun WarehouseBoxCard(
                     }
                 }
                 IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFF64748B), modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Delete, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -992,15 +1000,16 @@ fun AccountProfileCard(
     authStore: DtsAuthStore,
     onToast: (String) -> Unit
 ) {
+    val palette = LocalDtsPalette.current
     val user = authStore.currentUser
     var showForgot by remember { mutableStateOf(false) }
 
     Surface(
-        color = AuthCard,
+        color = palette.card,
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, AuthBorder, RoundedCornerShape(16.dp))
+            .border(1.dp, palette.border, RoundedCornerShape(16.dp))
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1008,14 +1017,14 @@ fun AccountProfileCard(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .background(AuthBlue),
+                        .background(palette.accent),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(Icons.Default.Person, contentDescription = null, tint = Color.White)
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(user?.name ?: "Tài khoản", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text(user?.email ?: "", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                    Text(user?.name ?: "Tài khoản", color = palette.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(user?.email ?: "", color = palette.textSecondary, fontSize = 11.5.sp)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1029,7 +1038,7 @@ fun AccountProfileCard(
                         authStore.logout()
                         onToast("Đã đăng xuất")
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AuthRed),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.danger, contentColor = Color.White),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.Logout, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -1058,6 +1067,7 @@ fun ChangePasswordDialog(
     onDismiss: () -> Unit,
     onSuccess: (String) -> Unit
 ) {
+    val palette = LocalDtsPalette.current
     val scope = rememberCoroutineScope()
     var oldPass by remember { mutableStateOf("") }
     var newPass by remember { mutableStateOf("") }
@@ -1069,14 +1079,14 @@ fun ChangePasswordDialog(
 
     AlertDialog(
         onDismissRequest = { if (!isLoading) onDismiss() },
-        containerColor = AuthCard,
-        titleContentColor = Color.White,
+        containerColor = palette.card,
+        titleContentColor = palette.textPrimary,
         title = { Text("Đổi mật khẩu", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     "Nhập mật khẩu hiện tại để xác minh, sau đó đặt mật khẩu mới (tối thiểu 6 ký tự).",
-                    color = Color(0xFF94A3B8),
+                    color = palette.textSecondary,
                     fontSize = 12.sp
                 )
                 OutlinedTextField(
@@ -1114,7 +1124,7 @@ fun ChangePasswordDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (errorMsg.isNotBlank()) {
-                    Text(errorMsg, color = AuthRed, fontSize = 11.5.sp)
+                    Text(errorMsg, color = palette.danger, fontSize = 11.5.sp)
                 }
             }
         },
@@ -1139,7 +1149,7 @@ fun ChangePasswordDialog(
                 }
             ) {
                 if (isLoading) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.textPrimary)
                 } else {
                     Text("Cập nhật")
                 }

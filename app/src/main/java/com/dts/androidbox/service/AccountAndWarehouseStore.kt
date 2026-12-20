@@ -159,20 +159,53 @@ class WarehouseStore(context: Context) {
      * Automatically deducts a matching box from IN_STOCK or CARRIED -> INSTALLED when a NEW_INSTALL is saved.
      * Returns true if a box was deducted.
      */
+    private fun canonicalOcrMac(raw: String): String =
+        normalizeWarehouseMac(raw)
+            .filter { it.isLetterOrDigit() }
+            .map { ch ->
+                when (ch) {
+                    'O' -> '0'
+                    'I', 'L' -> '1'
+                    'Z' -> '2'
+                    'S' -> '5'
+                    'G' -> '6'
+                    'B' -> '8'
+                    else -> ch
+                }
+            }.joinToString("")
+
     fun markInstalledIfInWarehouse(rawMac: String, locationNote: String = ""): Boolean {
         val norm = normalizeWarehouseMac(rawMac)
         if (norm.isBlank()) return false
-        val idx = boxes.indexOfFirst { normalizeWarehouseMac(it.mac) == norm }
+        // 1. Exact normalized MAC match among IN_STOCK or CARRIED boxes
+        var idx = boxes.indexOfFirst {
+            (it.status == WarehouseStatus.IN_STOCK || it.status == WarehouseStatus.CARRIED) &&
+                !isPlaceholderMac(it.mac) &&
+                normalizeWarehouseMac(it.mac) == norm
+        }
+        // 2. Safe OCR-lookalike fallback (e.g. 8 vs B, 0 vs O) ONLY if 1 unique candidate matches
+        if (idx < 0) {
+            val targetCanon = canonicalOcrMac(norm)
+            if (targetCanon.length == 12) {
+                val matches = boxes.indices.filter { i ->
+                    val b = boxes[i]
+                    (b.status == WarehouseStatus.IN_STOCK || b.status == WarehouseStatus.CARRIED) &&
+                        !isPlaceholderMac(b.mac) &&
+                        canonicalOcrMac(b.mac) == targetCanon
+                }
+                if (matches.size == 1) {
+                    idx = matches.first()
+                }
+            }
+        }
         if (idx >= 0) {
             val cur = boxes[idx]
-            if (cur.status == WarehouseStatus.IN_STOCK || cur.status == WarehouseStatus.CARRIED) {
-                boxes[idx] = cur.copy(
-                    status = WarehouseStatus.INSTALLED,
-                    note = locationNote.trim().ifBlank { cur.note }
-                )
-                save()
-                return true
-            }
+            boxes[idx] = cur.copy(
+                status = WarehouseStatus.INSTALLED,
+                note = locationNote.trim().ifBlank { cur.note }
+            )
+            save()
+            return true
         }
         return false
     }

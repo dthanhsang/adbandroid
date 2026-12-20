@@ -3786,17 +3786,18 @@ private fun InstallNewForm(
                     ),
                     updatedBy = displayName
                 )
+                var customToast: String? = null
                 if (selectedActionType == InstallationActionType.NEW_INSTALL) {
                     val deducted = warehouseStore.markInstalledIfInWarehouse(
                         normMac,
                         listOfNotNull(room.trim().ifBlank { null }, address.trim().ifBlank { null }).joinToString(" - ")
                     )
                     if (deducted) {
-                        onToast("Đã lưu ca & tự trừ 1 box khỏi kho!")
+                        customToast = "Đã lưu ca & tự trừ 1 box khỏi kho!"
                     }
                 } else if (selectedActionType == InstallationActionType.RETRIEVE) {
                     if (warehouseStore.recallToStock(normMac)) {
-                        onToast("Đã thu hồi $normMac về lại kho!")
+                        customToast = "Đã thu hồi $normMac về lại kho!"
                     }
                 }
                 selectedActionType = InstallationActionType.NEW_INSTALL
@@ -3809,6 +3810,7 @@ private fun InstallNewForm(
                 note = "" 
                 photoUris = emptyList()
                 onSaved()
+                customToast?.let { onToast(it) }
             },
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().height(50.dp)
@@ -3919,15 +3921,6 @@ private fun InstallListView(
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
         )
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf("Tất cả", "Hôm nay", "7 ngày", "30 ngày").forEachIndexed { idx, lbl ->
-                FilterChip(selected = dateFilterIdx == idx, onClick = { dateFilterIdx = idx }, label = { Text(lbl, fontSize = 11.sp) })
-            }
-        }
-        Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),

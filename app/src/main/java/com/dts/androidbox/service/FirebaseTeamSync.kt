@@ -58,7 +58,7 @@ class FirebaseTeamSync(private val context: Context) {
     private companion object {
         const val PREFS = "dts_firebase_sync"
         const val DEFAULT_PROJECT_ID = "dts-1f1a8"
-        const val DEFAULT_API_KEY = "AIzaSyA6HAx3mMKxITcGDHeUo7eBj_IbukeE2gs"
+        const val DEFAULT_API_KEY = "AIzaSyA2DJDjJaYBNc1FOTZjjUD9Y__V-juIFnc"
         const val KEY_DISPLAY_NAME = "display_name"
         const val KEY_TEAM_CODE = "team_code"
         const val KEY_TEAM_NAME = "team_name"
@@ -743,6 +743,73 @@ class FirebaseTeamSync(private val context: Context) {
             _isSyncing.value = false
         }
     }
+
+
+    private var accountEmailKey: String = ""
+
+    fun setAccountEmail(email: String?) {
+        val clean = email?.trim()?.lowercase().orEmpty()
+        accountEmailKey = if (clean.isNotBlank()) {
+            clean.replace(Regex("[^a-z0-9]"), "_")
+        } else ""
+        if (!hasActiveTeam && accountEmailKey.isNotBlank()) {
+            _lastSyncText.value = "Sẵn sàng đồng bộ tài khoản cá nhân"
+        }
+    }
+
+    private fun personalDocUrl(): String =
+        "https://firestore.googleapis.com/v1/projects/$projectId/databases/(default)/documents/users/$accountEmailKey"
+
+    /**
+     * Đồng bộ dữ liệu cá nhân lên Firestore (`users/<emailKey>`) khi người dùng dùng 1 mình (chưa tham gia Team).
+     */
+    suspend fun pushPersonalSnapshot(
+        installations: List<BoxInstallation>,
+        history: List<InstallationHistoryEntry>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (accountEmailKey.isBlank() || !isOnline()) return@withContext false
+        runCatching {
+            _isSyncing.value = true
+            val fields = JsonObject().apply {
+                add("emailKey", strField(accountEmailKey))
+                add("updatedAt", strField(nowIso()))
+                add("capNhatLuc", strField(nowReadable()))
+                add("nguoiCapNhat", strField(_displayName.value))
+                add("soBoxDangChay", intField(installations.count { it.actionType != InstallationActionType.RETRIEVE }))
+                add("soBoxDaThuHoi", intField(installations.count { it.actionType == InstallationActionType.RETRIEVE }))
+                add("tongNhatKy", intField(history.size))
+                add("installationsJson", strField(gson.toJson(installations)))
+                add("historyJson", strField(gson.toJson(history)))
+            }
+            val body = JsonObject().apply { add("fields", fields) }.toString()
+            httpJsonAuth("PATCH", personalDocUrl(), body)
+            _lastSyncText.value = "Đã lưu cá nhân lúc ${nowShortClock()}"
+            _lastError.value = null
+            true
+        }.getOrElse { e ->
+            _lastError.value = e.message
+            false
+        }.also {
+            _isSyncing.value = false
+        }
+    }
+
+    suspend fun pullPersonalSnapshot(): Pair<List<BoxInstallation>, List<InstallationHistoryEntry>>? =
+        withContext(Dispatchers.IO) {
+            if (accountEmailKey.isBlank() || !isOnline()) return@withContext null
+            runCatching {
+                val raw = httpJsonAuth("GET", personalDocUrl(), null)
+                val obj = JsonParser.parseString(raw).asJsonObject
+                val fields = obj.getAsJsonObject("fields") ?: return@withContext null
+                val instJson = getStrField(fields, "installationsJson").orEmpty()
+                val histJson = getStrField(fields, "historyJson").orEmpty()
+                val instType = object : TypeToken<List<BoxInstallation>>() {}.type
+                val histType = object : TypeToken<List<InstallationHistoryEntry>>() {}.type
+                val insts: List<BoxInstallation> = if (instJson.isNotBlank()) gson.fromJson(instJson, instType) else emptyList()
+                val hists: List<InstallationHistoryEntry> = if (histJson.isNotBlank()) gson.fromJson(histJson, histType) else emptyList()
+                insts to hists
+            }.getOrNull()
+        }
 
     fun clearUnseenRemote() {
         _unseenRemoteCount.value = 0

@@ -95,6 +95,54 @@ class WarehouseStore(context: Context) {
         return true to "Đã nhập kho (+1): $mac"
     }
 
+    /**
+     * Bulk stock-in without requiring MAC addresses (up to 200 boxes per batch).
+     */
+    fun importBulkWithoutMac(
+        quantity: Int,
+        model: String = "TX3 Mini 2/16",
+        source: String = "",
+        note: String = ""
+    ): Pair<Boolean, String> {
+        val qty = quantity.coerceIn(1, 200)
+        if (quantity < 1) return false to "Số lượng phải lớn hơn 0"
+        val cleanModel = model.trim().ifBlank { "TX3 Mini 2/16" }
+        val cleanSource = source.trim().ifBlank { "Nhập lô" }
+        val cleanNote = note.trim()
+        val now = System.currentTimeMillis()
+        val batchTag = SimpleDateFormat("ddMM-HHmm", Locale.getDefault()).format(Date(now))
+        for (i in 1..qty) {
+            val code = "CHUA-MAC-$batchTag-${i.toString().padStart(2, '0')}"
+            boxes.add(
+                0,
+                WarehouseBox(
+                    mac = code,
+                    model = cleanModel,
+                    source = cleanSource,
+                    status = WarehouseStatus.IN_STOCK,
+                    note = cleanNote,
+                    importedAt = now
+                )
+            )
+        }
+        save()
+        return true to "Đã nhập lô (+$qty box): $cleanModel"
+    }
+
+    fun isPlaceholderMac(mac: String): Boolean = mac.startsWith("CHUA-MAC-", ignoreCase = true)
+
+    fun assignMacToBox(id: String, rawMac: String): Pair<Boolean, String> {
+        val mac = normalizeWarehouseMac(rawMac)
+        if (mac.length < 11) return false to "Địa chỉ MAC chưa hợp lệ"
+        val dup = boxes.firstOrNull { it.id != id && !isPlaceholderMac(it.mac) && normalizeWarehouseMac(it.mac) == mac }
+        if (dup != null) return false to "MAC $mac đã có trong kho (${dup.status.label})"
+        val idx = boxes.indexOfFirst { it.id == id }
+        if (idx < 0) return false to "Không tìm thấy box trong kho"
+        boxes[idx] = boxes[idx].copy(mac = mac)
+        save()
+        return true to "Đã gắn MAC: $mac"
+    }
+
     fun setStatus(id: String, status: WarehouseStatus, note: String? = null) {
         val idx = boxes.indexOfFirst { it.id == id }
         if (idx >= 0) {
@@ -412,5 +460,69 @@ class DtsAuthStore(context: Context) {
             return false to mapAuthError(err)
         }
         return true to "Đã gửi email khôi phục mật khẩu tới $cleanEmail. Hãy kiểm tra hộp thư (kể cả thư rác)."
+    }
+
+    suspend fun signInWithGoogleIdToken(googleIdToken: String): Pair<Boolean, String> {
+        if (googleIdToken.isBlank()) return false to "Không lấy được mã xác thực Google"
+        val payload = JSONObject()
+            .put("postBody", "id_token=$googleIdToken&providerId=google.com")
+            .put("requestUri", "http://localhost")
+            .put("returnIdpCredential", true)
+            .put("returnSecureToken", true)
+        val (ok, res) = postIdentity("accounts:signInWithIdp", payload)
+        if (!ok) {
+            val err = res.optJSONObject("error")?.optString("message") ?: "ERROR"
+            return false to mapAuthError(err)
+        }
+        val email = res.optString("email").trim().lowercase()
+        val displayName = res.optString("displayName")
+            .ifBlank { res.optString("fullName") }
+            .ifBlank { email.substringBefore("@") }
+        prefs.edit()
+            .putString("id_token", res.optString("idToken"))
+            .putString("refresh_token", res.optString("refreshToken"))
+            .apply()
+        setLoggedIn(DtsAccount(displayName, email))
+        return true to "Đăng nhập Google thành công"
+    }
+
+    suspend fun changePassword(currentPassword: String, newPassword: String): Pair<Boolean, String> {
+        val email = currentUser?.email?.trim()?.lowercase().orEmpty()
+        if (email.isBlank()) return false to "Chưa xác định được email tài khoản"
+        if (currentPassword.isBlank()) return false to "Vui lòng nhập mật khẩu hiện tại"
+        if (newPassword.length < 6) return false to "Mật khẩu mới cần tối thiểu 6 ký tự"
+        if (newPassword == currentPassword) return false to "Mật khẩu mới phải khác mật khẩu hiện tại"
+
+        // Re-authenticate with old password to verify & get a fresh idToken
+        val verifyPayload = JSONObject()
+            .put("email", email)
+            .put("password", currentPassword)
+            .put("returnSecureToken", true)
+        val (verifyOk, verifyRes) = postIdentity("accounts:signInWithPassword", verifyPayload)
+        if (!verifyOk) {
+            val err = verifyRes.optJSONObject("error")?.optString("message") ?: "INVALID_PASSWORD"
+            return if (err.contains("INVALID_PASSWORD") || err.contains("INVALID_LOGIN_CREDENTIALS")) {
+                false to "Mật khẩu hiện tại không đúng"
+            } else {
+                false to mapAuthError(err)
+            }
+        }
+        val freshToken = verifyRes.optString("idToken")
+        if (freshToken.isBlank()) return false to "Không xác thực được phiên đăng nhập"
+
+        val updatePayload = JSONObject()
+            .put("idToken", freshToken)
+            .put("password", newPassword)
+            .put("returnSecureToken", true)
+        val (updOk, updRes) = postIdentity("accounts:update", updatePayload)
+        if (!updOk) {
+            val err = updRes.optJSONObject("error")?.optString("message") ?: "ERROR"
+            return false to mapAuthError(err)
+        }
+        prefs.edit()
+            .putString("id_token", updRes.optString("idToken", freshToken))
+            .putString("refresh_token", updRes.optString("refreshToken"))
+            .apply()
+        return true to "Đổi mật khẩu thành công"
     }
 }

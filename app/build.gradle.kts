@@ -95,4 +95,7 @@ dependencies {
     implementation("androidx.camera:camera-view:1.3.4")
     implementation("com.google.mlkit:barcode-scanning:17.2.0")
     implementation("com.google.mlkit:text-recognition:16.0.0")
+
+    // Google Sign-In (native account chooser)
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
 }

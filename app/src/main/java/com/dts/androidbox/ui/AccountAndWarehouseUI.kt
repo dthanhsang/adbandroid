@@ -57,7 +57,27 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.File
 import com.dts.androidbox.service.DtsAuthStore
 import com.dts.androidbox.service.WarehouseBox
 import com.dts.androidbox.service.WarehouseStatus
@@ -71,11 +91,82 @@ private val AuthGreen = Color(0xFF10B981)
 private val AuthAmber = Color(0xFFF59E0B)
 private val AuthRed = Color(0xFFEF4444)
 
+
+private const val GOOGLE_WEB_CLIENT_ID = "1080487133665-fudcccc9342s8euops1uhfibht5gih0g.apps.googleusercontent.com"
+
+private fun createTempMacPhotoUri(context: Context): Uri {
+    val dir = File(context.cacheDir, "mac_scan").apply { mkdirs() }
+    val file = File(dir, "mac_${System.currentTimeMillis()}.jpg")
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+}
+
+private fun extractMacFromImageUri(
+    context: Context,
+    uri: Uri,
+    onResult: (String?) -> Unit
+) {
+    runCatching {
+        val image = InputImage.fromFilePath(context, uri)
+        val barcodeClient = BarcodeScanning.getClient()
+        val textClient = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        barcodeClient.process(image)
+            .addOnSuccessListener { barcodes ->
+                val hit = barcodes.firstNotNullOfOrNull { bc ->
+                    bc.rawValue?.let { MacRegexHelper.extract(it) }
+                }
+                if (hit != null) {
+                    onResult(hit)
+                } else {
+                    textClient.process(image)
+                        .addOnSuccessListener { visionText ->
+                            onResult(MacRegexHelper.extract(visionText.text))
+                        }
+                        .addOnFailureListener { onResult(null) }
+                }
+            }
+            .addOnFailureListener {
+                textClient.process(image)
+                    .addOnSuccessListener { visionText ->
+                        onResult(MacRegexHelper.extract(visionText.text))
+                    }
+                    .addOnFailureListener { onResult(null) }
+            }
+    }.onFailure { onResult(null) }
+}
+
 @Composable
 fun DtsAuthGateScreen(
     authStore: DtsAuthStore,
     onAuthenticated: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    var isGoogleLoading by remember { mutableStateOf(false) }
+    val googleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+        try {
+            val account = task.getResult(ApiException::class.java)
+            val idToken = account?.idToken
+            if (idToken.isNullOrBlank()) {
+                errorMsg = "Không lấy được mã xác thực Google. Vui lòng thử lại."
+                isGoogleLoading = false
+            } else {
+                scope.launch {
+                    val (ok, msg) = authStore.signInWithGoogleIdToken(idToken)
+                    isGoogleLoading = false
+                    if (ok) onAuthenticated(msg) else errorMsg = msg
+                }
+            }
+        } catch (e: ApiException) {
+            isGoogleLoading = false
+            errorMsg = when (e.statusCode) {
+                12501 -> "" // User cancelled chooser
+                10 -> "Google Sign-In chưa gắn SHA-1 cho bản Android trên Console (mã 10). Vui lòng thêm SHA-1 hoặc đăng nhập bằng email/mật khẩu."
+                else -> "Đăng nhập Google thất bại (mã ${e.statusCode})."
+            }
+        }
+    }
     var isSignup by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -112,7 +203,7 @@ fun DtsAuthGateScreen(
                     Icon(Icons.Default.Tv, contentDescription = null, tint = Color.White, modifier = Modifier.size(26.dp))
                 }
                 Column {
-                    Text("DTS Box", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("Commal Tools", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.ExtraBold)
                     Text("Quản lý kho & lắp đặt thiết bị", color = Color(0xFF94A3B8), fontSize = 12.sp)
                 }
             }
@@ -230,14 +321,28 @@ fun DtsAuthGateScreen(
 
                     OutlinedButton(
                         onClick = {
-                            val fallbackEmail = email.trim().ifBlank { "google-user@dts.local" }
-                            authStore.loginQuickEmail(name.ifBlank { "Kỹ thuật viên" }, fallbackEmail)
-                            onAuthenticated("Đăng nhập nhanh thành công")
+                            errorMsg = ""
+                            isGoogleLoading = true
+                            val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                                .requestIdToken(GOOGLE_WEB_CLIENT_ID)
+                                .requestEmail()
+                                .build()
+                            val client = GoogleSignIn.getClient(context, gso)
+                            client.signOut().addOnCompleteListener {
+                                googleLauncher.launch(client.signInIntent)
+                            }
                         },
+                        enabled = !isGoogleLoading,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Tiếp tục với Google", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        if (isGoogleLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Đang mở Google…", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        } else {
+                            Text("Tiếp tục với Google", fontWeight = FontWeight.SemiBold, color = Color.White)
+                        }
                     }
                 }
             }
@@ -497,7 +602,9 @@ fun WarehouseSectionCard(
                         warehouseStore.setStatus(box.id, WarehouseStatus.IN_STOCK)
                         onToast("Đã đưa về Trong kho: ${box.mac}")
                     },
-                    onInstall = { onInstallBox(box.mac) },
+                    isPlaceholder = warehouseStore.isPlaceholderMac(box.mac),
+                    onAssignMac = { assignMacTarget = box },
+                    onInstall = { onInstallBox(if (warehouseStore.isPlaceholderMac(box.mac)) "" else box.mac) },
                     onDelete = {
                         warehouseStore.deleteBox(box.id)
                         onToast("Đã xoá box ${box.mac} khỏi kho")
@@ -507,25 +614,147 @@ fun WarehouseSectionCard(
         }
     }
 
+    var assignMacTarget by remember { mutableStateOf<WarehouseBox?>(null) }
+
     if (showImportDialog) {
+        val context = LocalContext.current
+        var importMode by remember { mutableIntStateOf(0) } // 0: Theo MAC, 1: Số lượng lớn
         var macInput by remember { mutableStateOf("") }
+        var qtyInput by remember { mutableStateOf("10") }
         var modelInput by remember { mutableStateOf("TX3 Mini 2/16") }
         var sourceInput by remember { mutableStateOf("Lô mới") }
         var noteInput by remember { mutableStateOf("") }
+        var showScanner by remember { mutableStateOf(false) }
+        var ocrLoading by remember { mutableStateOf(false) }
+        var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+        val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+            val uri = pendingCameraUri
+            if (ok && uri != null) {
+                ocrLoading = true
+                extractMacFromImageUri(context, uri) { detected ->
+                    ocrLoading = false
+                    if (detected != null) {
+                        macInput = detected
+                        onToast("Đã nhận diện MAC: $detected")
+                    } else {
+                        onToast("Không tìm thấy MAC trong ảnh chụp")
+                    }
+                }
+            }
+        }
+        val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                ocrLoading = true
+                extractMacFromImageUri(context, uri) { detected ->
+                    ocrLoading = false
+                    if (detected != null) {
+                        macInput = detected
+                        onToast("Đã nhận diện MAC: $detected")
+                    } else {
+                        onToast("Không tìm thấy MAC trong ảnh đã chọn")
+                    }
+                }
+            }
+        }
 
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
-            title = { Text("Nhập box mới vào kho", fontWeight = FontWeight.Bold) },
+            containerColor = AuthCard,
+            titleContentColor = Color.White,
+            title = {
+                Text(
+                    if (importMode == 0) "Nhập box vào kho" else "Nhập số lượng lớn",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = macInput,
-                        onValueChange = { macInput = it },
-                        label = { Text("MAC Address") },
-                        placeholder = { Text("F2:24:F1:XX:XX:XX") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilterChip(
+                            selected = importMode == 0,
+                            onClick = { importMode = 0 },
+                            label = { Text("Theo MAC", fontSize = 11.5.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = importMode == 1,
+                            onClick = { importMode = 1 },
+                            label = { Text("Số lượng lớn", fontSize = 11.5.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (importMode == 0) {
+                        OutlinedTextField(
+                            value = macInput,
+                            onValueChange = { macInput = it },
+                            label = { Text("MAC Address") },
+                            placeholder = { Text("F2:24:F1:XX:XX:XX") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { showScanner = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Quét", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val uri = createTempMacPhotoUri(context)
+                                    pendingCameraUri = uri
+                                    cameraLauncher.launch(uri)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Chụp", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { galleryLauncher.launch("image/*") },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Ảnh", fontSize = 11.sp)
+                            }
+                        }
+                        if (ocrLoading) {
+                            Text("Đang đọc mã MAC từ ảnh…", color = Color(0xFF60A5FA), fontSize = 11.sp)
+                        }
+                    } else {
+                        Text(
+                            "Không cần nhập MAC ngay. Có thể gắn MAC sau khi xuất/lắp.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.5.sp
+                        )
+                        OutlinedTextField(
+                            value = qtyInput,
+                            onValueChange = { qtyInput = it.filter { ch -> ch.isDigit() }.take(3) },
+                            label = { Text("Số lượng (tối đa 200)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(5, 10, 20, 50).forEach { q ->
+                                FilterChip(
+                                    selected = qtyInput == q.toString(),
+                                    onClick = { qtyInput = q.toString() },
+                                    label = { Text("+$q", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = modelInput,
                         onValueChange = { modelInput = it },
@@ -551,15 +780,106 @@ fun WarehouseSectionCard(
             },
             confirmButton = {
                 Button(onClick = {
-                    val (ok, msg) = warehouseStore.importBox(macInput, modelInput, sourceInput, noteInput)
-                    onToast(msg)
-                    if (ok) showImportDialog = false
-                }) { Text("Thêm (+1)") }
+                    if (importMode == 0) {
+                        val (ok, msg) = warehouseStore.importBox(macInput, modelInput, sourceInput, noteInput)
+                        onToast(msg)
+                        if (ok) showImportDialog = false
+                    } else {
+                        val qty = qtyInput.toIntOrNull() ?: 0
+                        val (ok, msg) = warehouseStore.importBulkWithoutMac(qty, modelInput, sourceInput, noteInput)
+                        onToast(msg)
+                        if (ok) showImportDialog = false
+                    }
+                }) {
+                    Text(if (importMode == 0) "Thêm (+1)" else "Nhập lô (+${qtyInput.ifBlank { "0" }})")
+                }
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) { Text("Huỷ") }
             }
         )
+
+        if (showScanner) {
+            LiveMACScannerDialog(
+                onDetected = { scanned ->
+                    macInput = scanned
+                    showScanner = false
+                    onToast("Đã quét MAC: $scanned")
+                },
+                onDismiss = { showScanner = false }
+            )
+        }
+    }
+
+    assignMacTarget?.let { target ->
+        val context = LocalContext.current
+        var macInput by remember { mutableStateOf("") }
+        var showScanner by remember { mutableStateOf(false) }
+        var pendingUri by remember { mutableStateOf<Uri?>(null) }
+        val camLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+            val uri = pendingUri
+            if (ok && uri != null) {
+                extractMacFromImageUri(context, uri) { d ->
+                    if (d != null) macInput = d else onToast("Không đọc được MAC từ ảnh")
+                }
+            }
+        }
+        val galLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                extractMacFromImageUri(context, uri) { d ->
+                    if (d != null) macInput = d else onToast("Không đọc được MAC từ ảnh")
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { assignMacTarget = null },
+            containerColor = AuthCard,
+            titleContentColor = Color.White,
+            title = { Text("Gắn MAC cho box", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = macInput,
+                        onValueChange = { macInput = it },
+                        label = { Text("MAC Address") },
+                        placeholder = { Text("F2:24:F1:XX:XX:XX") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { showScanner = true }, modifier = Modifier.weight(1f)) {
+                            Text("Quét", fontSize = 11.sp)
+                        }
+                        OutlinedButton(onClick = {
+                            val u = createTempMacPhotoUri(context)
+                            pendingUri = u
+                            camLauncher.launch(u)
+                        }, modifier = Modifier.weight(1f)) {
+                            Text("Chụp", fontSize = 11.sp)
+                        }
+                        OutlinedButton(onClick = { galLauncher.launch("image/*") }, modifier = Modifier.weight(1f)) {
+                            Text("Ảnh", fontSize = 11.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val (ok, msg) = warehouseStore.assignMacToBox(target.id, macInput)
+                    onToast(msg)
+                    if (ok) assignMacTarget = null
+                }) { Text("Lưu MAC") }
+            },
+            dismissButton = {
+                TextButton(onClick = { assignMacTarget = null }) { Text("Huỷ") }
+            }
+        )
+        if (showScanner) {
+            LiveMACScannerDialog(
+                onDetected = { scanned -> macInput = scanned; showScanner = false },
+                onDismiss = { showScanner = false }
+            )
+        }
     }
 }
 
@@ -580,6 +900,8 @@ private fun KpiMini(label: String, value: Int, color: Color, modifier: Modifier 
 @Composable
 private fun WarehouseBoxCard(
     box: WarehouseBox,
+    isPlaceholder: Boolean = false,
+    onAssignMac: () -> Unit = {},
     onCarry: () -> Unit,
     onReturn: () -> Unit,
     onInstall: () -> Unit,
@@ -605,7 +927,24 @@ private fun WarehouseBoxCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(box.mac, color = Color.White, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    if (isPlaceholder) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Chưa gắn MAC", color = AuthAmber, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            Text(
+                                "Gắn MAC",
+                                color = Color(0xFF60A5FA),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF60A5FA).copy(alpha = 0.16f))
+                                    .clickable { onAssignMac() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else {
+                        Text(box.mac, color = Color.White, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
                     Text("${box.model} • ${box.source} • ${box.formattedTime()}", color = Color(0xFF94A3B8), fontSize = 10.5.sp)
                 }
                 Text(
@@ -702,14 +1041,112 @@ fun AccountProfileCard(
     }
 
     if (showForgot) {
-        ForgotPasswordOtpDialog(
+        ChangePasswordDialog(
             authStore = authStore,
-            initialEmail = user?.email.orEmpty(),
             onDismiss = { showForgot = false },
-            onResetSuccess = { msg ->
+            onSuccess = { msg ->
                 showForgot = false
                 onToast(msg)
             }
         )
     }
+}
+
+@Composable
+fun ChangePasswordDialog(
+    authStore: DtsAuthStore,
+    onDismiss: () -> Unit,
+    onSuccess: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var oldPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var confirmPass by remember { mutableStateOf("") }
+    var showOld by remember { mutableStateOf(false) }
+    var showNew by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = { if (!isLoading) onDismiss() },
+        containerColor = AuthCard,
+        titleContentColor = Color.White,
+        title = { Text("Đổi mật khẩu", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "Nhập mật khẩu hiện tại để xác minh, sau đó đặt mật khẩu mới (tối thiểu 6 ký tự).",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = oldPass,
+                    onValueChange = { oldPass = it; errorMsg = "" },
+                    label = { Text("Mật khẩu hiện tại") },
+                    singleLine = true,
+                    visualTransformation = if (showOld) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showOld = !showOld }) {
+                            Icon(if (showOld) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = newPass,
+                    onValueChange = { newPass = it; errorMsg = "" },
+                    label = { Text("Mật khẩu mới") },
+                    singleLine = true,
+                    visualTransformation = if (showNew) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showNew = !showNew }) {
+                            Icon(if (showNew) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = confirmPass,
+                    onValueChange = { confirmPass = it; errorMsg = "" },
+                    label = { Text("Xác nhận mật khẩu mới") },
+                    singleLine = true,
+                    visualTransformation = if (showNew) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (errorMsg.isNotBlank()) {
+                    Text(errorMsg, color = AuthRed, fontSize = 11.5.sp)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isLoading,
+                onClick = {
+                    when {
+                        oldPass.isBlank() -> errorMsg = "Vui lòng nhập mật khẩu hiện tại"
+                        newPass.length < 6 -> errorMsg = "Mật khẩu mới cần tối thiểu 6 ký tự"
+                        newPass != confirmPass -> errorMsg = "Xác nhận mật khẩu mới chưa khớp"
+                        else -> {
+                            isLoading = true
+                            errorMsg = ""
+                            scope.launch {
+                                val (ok, msg) = authStore.changePassword(oldPass, newPass)
+                                isLoading = false
+                                if (ok) onSuccess(msg) else errorMsg = msg
+                            }
+                        }
+                    }
+                }
+            ) {
+                if (isLoading) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                } else {
+                    Text("Cập nhật")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isLoading, onClick = onDismiss) { Text("Huỷ") }
+        }
+    )
 }

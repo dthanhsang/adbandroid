@@ -813,6 +813,37 @@ class AirDroidAutomator(
         return enablePermissionsAndRemote(onProgress, onLog)
     }
 
+    private suspend fun dismissVerificationDialog(
+        initialNodes: List<UiNodeInfo>,
+        pct: Int,
+        onLog: (String) -> Unit
+    ): Pair<List<UiNodeInfo>, Boolean> {
+        var nodes = initialNodes
+        for (attempt in 1..5) {
+            if (!isEmailVerificationScreen(nodes)) {
+                return Pair(nodes, true)
+            }
+            logStep(pct, "Phát hiện bảng Verification Needed (lần $attempt/5) — đang đóng Got it…", onLog)
+            val gotIt = findVerificationGotIt(nodes)
+                ?: nodes.firstOrNull {
+                    it.pkg == PACKAGE_NAME &&
+                        (it.text.trim().equals("Got it", ignoreCase = true) ||
+                            it.labelLower.contains("got it") ||
+                            it.text.trim().equals("OK", ignoreCase = true))
+                }
+            if (gotIt != null && attempt <= 2) {
+                tap(gotIt, pct, "Đóng Verification Needed (Got it #$attempt)", onLog)
+            } else {
+                // Fallback chắc chắn: gửi phím BACK để đóng Dialog kể cả khi tap trượt hoặc không bắt được node
+                logStep(pct, "Gửi phím BACK (keyevent 4) để đóng Verification Needed (#$attempt)…", onLog)
+                runShell("input keyevent 4")
+            }
+            delay(1300)
+            nodes = ensureAirDroidInForeground(pct, onLog)
+        }
+        return Pair(nodes, !isEmailVerificationScreen(nodes))
+    }
+
     suspend fun resumeAfterVerifyAndEnableRemote(
         email: String,
         password: String,
@@ -821,23 +852,36 @@ class AirDroidAutomator(
         onStepUpdate: ((List<AirDroidStepReport>) -> Unit)? = null
     ): AirDroidFlowState {
         if (onStepUpdate != null) stepListener = onStepUpdate
-        updateStep("verify", StepStatus.RUNNING, "Đang đóng Got it & bấm lại Sign in…")
-        onProgress("Bước 6: Đăng nhập lại sau xác nhận Email…", 0.55f)
-        logStep(55, "Người dùng đã xác nhận Email — bắt đầu đăng nhập lại…", onLog)
+        updateStep("verify", StepStatus.RUNNING, "Đang đóng bảng Got it & xác minh màn hình…")
+        onProgress("Bước 6: Đang đóng bảng Got it…", 0.55f)
+        logStep(55, "Người dùng đã xác nhận Email — bắt đầu đóng Got it & đăng nhập lại…", onLog)
 
         var nodes = ensureAirDroidInForeground(55, onLog)
-        nodes = clearBlockingPopupsAndStorage(nodes, 55, onLog).first
 
-        val gotIt = findVerificationGotIt(nodes)
-        if (gotIt != null) {
-            tap(gotIt, 56, "Đóng Verification Needed (Got it)", onLog)
-            delay(1300)
-            nodes = ensureAirDroidInForeground(56, onLog)
+        // 1. Đóng bắt buộc bảng Verification Needed (Got it -> BACK fallback) và xác minh đã tắt thật
+        val dismissed = dismissVerificationDialog(nodes, 56, onLog)
+        nodes = dismissed.first
+        if (!dismissed.second) {
+            logStep(56, "CẢNH BÁO: Chưa đóng được bảng Verification Needed sau 5 lần thử — ${summarizeVisibleScreen(nodes)}", onLog)
+            updateStep("verify", StepStatus.ERROR, "Không đóng được bảng Got it — hãy bấm Got it thủ công rồi bấm Tiếp tục")
+            onProgress("Không đóng được bảng Got it", 0.55f)
+            return AirDroidFlowState.WAITING_EMAIL_VERIFY
+        }
+        logStep(56, "OK: Đã xác minh đóng bảng Got it thành công! Màn hình: ${summarizeVisibleScreen(nodes)}", onLog)
+
+        // 2. Xử lý nếu còn sót popup Update (Cancel) / quảng cáo (X/BACK)
+        val updateCancel = findUpdateCancelButton(nodes)
+        if (updateCancel != null) {
+            tap(updateCancel, 57, "Update available -> Cancel", onLog)
+            delay(1100)
+            nodes = ensureAirDroidInForeground(57, onLog)
         }
 
+        // 3. Nếu ô Email trống thì điền lại; nếu đã còn sẵn thì giữ nguyên và bấm thẳng nút Sign in xanh dưới
         var editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
         val emailEmpty = editTexts.isNotEmpty() && editTexts.first().text.isBlank()
         if (editTexts.isNotEmpty() && emailEmpty && email.isNotBlank() && password.isNotBlank()) {
+            updateStep("verify", StepStatus.RUNNING, "Ô Email trống -> đang điền lại…")
             val passField = editTexts.firstOrNull { it.password } ?: editTexts.getOrNull(1)
             clearAndType(editTexts.first(), email.trim(), isSecret = false, pct = 57, label = "Email", onLog = onLog)
             if (passField != null) {
@@ -849,21 +893,43 @@ class AirDroidAutomator(
             editTexts = nodes.filter { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
         }
 
+        // 4. Bấm lại nút xanh "Sign in" LỚN BÊN DƯỚI để đăng nhập thật
+        updateStep("verify", StepStatus.RUNNING, "Đã đóng Got it — đang bấm lại nút Sign in xanh dưới…")
+        onProgress("Bước 6: Bấm lại nút Sign in xanh dưới…", 0.59f)
         val submitAgain = findLoginSubmitButton(nodes, editTexts)
         if (submitAgain != null) {
             tap(submitAgain, 59, "Sign in lại sau xác nhận Email (nút xanh lớn)", onLog)
-            delay(3000)
-            nodes = ensureAirDroidInForeground(60, onLog)
-            logStep(60, "Sau Sign in lại: ${summarizeVisibleScreen(nodes)}", onLog)
+        } else if (editTexts.isNotEmpty()) {
+            logStep(59, "Không thấy nút Sign in xanh dưới -> gửi phím Enter (66). ${summarizeVisibleScreen(nodes)}", onLog)
+            runShell("input keyevent 66")
+        } else {
+            logStep(59, "Không còn form Sign in (có thể đã đăng nhập xong) — ${summarizeVisibleScreen(nodes)}", onLog)
         }
 
-        if (isEmailVerificationScreen(nodes)) {
-            updateStep("verify", StepStatus.WARNING, "Vẫn còn bảng Verification Needed — hãy xác nhận trong email")
-            onProgress("Vẫn còn yêu cầu xác nhận Email", 0.55f)
-            return AirDroidFlowState.WAITING_EMAIL_VERIFY
+        // 5. Chờ & xác minh đăng nhập lại thành công (tối đa ~8s)
+        var verifiedLogin = false
+        for (waitIdx in 1..4) {
+            delay(2000)
+            nodes = ensureAirDroidInForeground(59 + waitIdx, onLog)
+            if (isEmailVerificationScreen(nodes)) {
+                logStep(60, "CẢNH BÁO: Sau khi bấm Sign in lại, bảng Verification Needed vẫn hiện lại (chưa xác nhận email hoặc chậm đồng bộ).", onLog)
+                updateStep("verify", StepStatus.WARNING, "Vẫn hiện Verification Needed — hãy kiểm tra link xác nhận trong email")
+                onProgress("Vẫn còn yêu cầu xác nhận Email", 0.55f)
+                return AirDroidFlowState.WAITING_EMAIL_VERIFY
+            }
+            val stillOnLogin = nodes.any { it.pkg == PACKAGE_NAME && it.className.contains("EditText", ignoreCase = true) }
+            if (!stillOnLogin || findSecurityIntroOk(nodes) != null || findRemoteControlRow(nodes) != null || isStoragePermissionScreen(nodes)) {
+                verifiedLogin = true
+                logStep(60 + waitIdx, "OK: Đã rời màn hình đăng nhập sau lần Sign in lại!", onLog)
+                break
+            }
         }
 
-        updateStep("verify", StepStatus.SUCCESS, "Đã xác nhận & đăng nhập lại thành công")
+        updateStep(
+            "verify",
+            if (verifiedLogin) StepStatus.SUCCESS else StepStatus.WARNING,
+            if (verifiedLogin) "Đã đóng Got it & đăng nhập lại thành công" else "Đã đóng Got it & bấm Sign in lại (đang chờ chuyển màn)"
+        )
         return enablePermissionsAndRemote(onProgress, onLog)
     }
 

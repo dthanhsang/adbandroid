@@ -57,7 +57,8 @@ data class AndroidBox(
     val isCompleted: Boolean = false,
     @JsonAdapter(NullableIsoDateLongAdapter::class)
     val completedAt: Long? = null,
-    val note: String? = null
+    val note: String? = null,
+    val airDroidEmail: String? = null
 ) {
     val address: String get() = "$host:$port"
 

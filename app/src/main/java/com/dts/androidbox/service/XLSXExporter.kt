@@ -31,7 +31,7 @@ object XLSXExporter {
         val outFile = File(dir, "DTS_BaoCao_$stamp.xlsx")
 
         val sheet1Rows = mutableListOf(
-            listOf("STT", "Tên hiển thị", "IP:Port", "MAC", "Trạng thái", "Địa chỉ GPS", "Ghi chú")
+            listOf("STT", "Tên hiển thị", "IP:Port", "MAC", "Email AirDroid", "Trạng thái", "Địa chỉ GPS", "Ghi chú")
         )
         boxes.forEachIndexed { i, b ->
             sheet1Rows += listOf(
@@ -39,6 +39,7 @@ object XLSXExporter {
                 b.displayTitle,
                 b.address,
                 b.macAddress.orEmpty(),
+                b.airDroidEmail.orEmpty(),
                 if (b.isCompleted) "Hoàn thành" else "Chưa hoàn thành",
                 b.locationName.orEmpty(),
                 b.note.orEmpty()
@@ -46,7 +47,7 @@ object XLSXExporter {
         }
 
         val sheet2Rows = mutableListOf(
-            listOf("STT", "Tác vụ", "MAC", "MAC cũ", "Dịch vụ", "Địa chỉ", "Phòng", "Email", "Ghi chú", "Thời gian", "Lat", "Lon")
+            listOf("STT", "Tác vụ", "MAC", "MAC cũ", "Dịch vụ", "Địa chỉ", "Phòng", "Email AirDroid", "Ghi chú", "Thời gian", "Lat", "Lon")
         )
         installations.forEachIndexed { i, it ->
             sheet2Rows += listOf(

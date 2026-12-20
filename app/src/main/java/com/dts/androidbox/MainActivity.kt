@@ -605,6 +605,7 @@ private fun DtsAppRoot(
                     )
 
                     DtsTab.UTILITIES -> UtilitiesTab(
+                        boxStore = boxStore,
                         connectedHost = connectedHost,
                         onRunCommandResult = { cmd -> runAdbShell(cmd) },
                         onToast = { showToast(it) }
@@ -1908,6 +1909,7 @@ private data class ScannedLauncherEntry(
 
 @Composable
 private fun UtilitiesTab(
+    boxStore: BoxStore,
     connectedHost: String?,
     onRunCommandResult: suspend (String) -> Result<String>,
     onToast: (String) -> Unit
@@ -2313,6 +2315,23 @@ private fun UtilitiesTab(
                 )
                 Spacer(Modifier.height(8.dp))
 
+                val saveMacEmailPairOnDone: suspend () -> Unit = {
+                    val host = connectedHost
+                    var resolvedMac = boxStore.boxes.value.firstOrNull { !host.isNullOrBlank() && it.host == host }?.macAddress
+                    if (resolvedMac.isNullOrBlank()) {
+                        val out = onRunCommandResult("cat /sys/class/net/eth0/address /sys/class/net/wlan0/address 2>/dev/null").getOrDefault("")
+                        resolvedMac = out.lineSequence()
+                            .map { it.trim().uppercase() }
+                            .firstOrNull { it.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) && it != "00:00:00:00:00:00" }
+                    }
+                    if (airEmail.isNotBlank()) {
+                        boxStore.saveMacAirDroidEmail(resolvedMac, host, airEmail)
+                        val macLabel = resolvedMac?.takeIf { it.isNotBlank() } ?: host.orEmpty()
+                        airLogs = airLogs + "[SAVED] Đã lưu MAC ($macLabel) ↔ ${airEmail.trim()} (tự gán sang mục Lắp đặt & xuất Excel)."
+                        onToast("Đã lưu $macLabel ↔ ${airEmail.trim()} & về Home!")
+                    }
+                }
+
                 val triggerAirResume: () -> Unit = {
                     if (connectedHost == null) {
                         onToast("Hãy kết nối Box trước")
@@ -2338,7 +2357,8 @@ private fun UtilitiesTab(
                             )
                             airState = res
                             if (res == AirDroidFlowState.DONE) {
-                                finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                saveMacEmailPairOnDone()
+                                finishTask("AirDroid Remote đã sẵn sàng & đã về Home!", 1800L)
                             }
                         }
                     }
@@ -2438,6 +2458,20 @@ private fun UtilitiesTab(
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                if (isBusy) {
+                                    Spacer(Modifier.height(10.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            airAutomator.requestSkipWait()
+                                            onToast("Đang bỏ qua chờ → sang bước tiếp theo!")
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Default.SkipNext, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Xác nhận xong — Bỏ qua chờ → Tiếp", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                                 if (isWaiting) {
@@ -2543,7 +2577,8 @@ private fun UtilitiesTab(
                                 )
                                 airState = res
                                 if (res == AirDroidFlowState.DONE) {
-                                    finishTask("AirDroid Remote đã sẵn sàng!", 1800L)
+                                    saveMacEmailPairOnDone()
+                                    finishTask("AirDroid Remote đã sẵn sàng & đã về Home!", 1800L)
                                 }
                             }
                         },
@@ -2842,6 +2877,12 @@ private fun InstallNewForm(
     var selectedService by remember { mutableStateOf(BoxServiceType.INTERNATIONAL) }
     var email by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
+    LaunchedEffect(mac) {
+        val savedEmail = boxStore.getEmailForMac(mac)
+        if (!savedEmail.isNullOrBlank() && email.isBlank()) {
+            email = savedEmail
+        }
+    }
     var showLiveScanner by remember { mutableStateOf(false) }
     var photoUris by remember { mutableStateOf<List<String>>(emptyList()) }
     var previewPhotoRef by remember { mutableStateOf<String?>(null) }
@@ -4009,7 +4050,7 @@ private fun BackupTab(
         val df = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN"))
         fun esc(v: String) = "\"" + v.replace("\"", "\"\"") + "\""
         val sb = StringBuilder("\uFEFF")
-        sb.appendLine("STT,Tên hiển thị,IP,Cổng,Địa chỉ MAC,Trạng thái,Ghi chú,Thời gian hoàn tất,Địa chỉ vị trí,Vĩ độ,Kinh độ,Link Google Maps")
+        sb.appendLine("STT,Tên hiển thị,IP,Cổng,Địa chỉ MAC,Email AirDroid,Trạng thái,Ghi chú,Thời gian hoàn tất,Địa chỉ vị trí,Vĩ độ,Kinh độ,Link Google Maps")
         filteredBoxes.forEachIndexed { idx, b ->
             val mapUrl = if (b.hasLocation) "https://maps.google.com/?q=${b.latitude},${b.longitude}" else ""
             val row = listOf(
@@ -4018,6 +4059,7 @@ private fun BackupTab(
                 b.host,
                 b.port.toString(),
                 b.macAddress.orEmpty(),
+                b.airDroidEmail.orEmpty(),
                 if (b.isCompleted) "Đã làm xong" else "Chưa làm",
                 b.note.orEmpty(),
                 b.completedAt?.let { df.format(Date(it)) }.orEmpty(),

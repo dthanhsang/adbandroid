@@ -61,7 +61,8 @@ class BoxStore(context: Context) {
                 locationName = box.locationName ?: prev.locationName,
                 isCompleted = box.isCompleted || prev.isCompleted,
                 completedAt = box.completedAt ?: prev.completedAt,
-                note = box.note?.takeIf { it.isNotBlank() } ?: prev.note
+                note = box.note?.takeIf { it.isNotBlank() } ?: prev.note,
+                airDroidEmail = box.airDroidEmail?.takeIf { it.isNotBlank() } ?: prev.airDroidEmail
             )
         } else {
             current.add(0, box)
@@ -88,6 +89,9 @@ class BoxStore(context: Context) {
         val updated = listOf(clean) + _installations.value
         _installations.value = updated
         saveList("installations", updated)
+        if (!clean.email.isNullOrBlank() && clean.macAddress.isNotBlank()) {
+            saveMacAirDroidEmail(clean.macAddress, null, clean.email)
+        }
         appendHistory(
             InstallationHistoryEntry(
                 installationId = clean.id,
@@ -117,6 +121,9 @@ class BoxStore(context: Context) {
         if (idx >= 0) current[idx] = clean else current.add(0, clean)
         _installations.value = current
         saveList("installations", current)
+        if (!clean.email.isNullOrBlank() && clean.macAddress.isNotBlank()) {
+            saveMacAirDroidEmail(clean.macAddress, null, clean.email)
+        }
         appendHistory(
             InstallationHistoryEntry(
                 installationId = clean.id,
@@ -203,6 +210,50 @@ class BoxStore(context: Context) {
                 it.actionType != InstallationActionType.RETRIEVE &&
                 normalizeMac(it.macAddress) == norm
         }
+    }
+
+
+    private val _macEmails = MutableStateFlow(loadMacEmailMap())
+    val macEmails: StateFlow<Map<String, String>> = _macEmails.asStateFlow()
+
+    fun getEmailForMac(mac: String?): String? {
+        val norm = normalizeMac(mac.orEmpty())
+        if (norm.isEmpty()) return null
+        return _macEmails.value[norm]
+            ?: _boxes.value.firstOrNull { normalizeMac(it.macAddress.orEmpty()) == norm }?.airDroidEmail?.takeIf { it.isNotBlank() }
+            ?: _installations.value.firstOrNull { normalizeMac(it.macAddress) == norm && !it.email.isNullOrBlank() }?.email
+    }
+
+    fun saveMacAirDroidEmail(mac: String?, host: String?, email: String) {
+        val cleanEmail = email.trim()
+        if (cleanEmail.isEmpty()) return
+        val normMac = normalizeMac(mac.orEmpty())
+        if (normMac.isNotEmpty()) {
+            val map = _macEmails.value.toMutableMap()
+            map[normMac] = cleanEmail
+            _macEmails.value = map
+            prefs.edit().putString("mac_airdroid_emails", gson.toJson(map)).apply()
+        }
+        val updatedBoxes = _boxes.value.map { b ->
+            val matchMac = normMac.isNotEmpty() && normalizeMac(b.macAddress.orEmpty()) == normMac
+            val matchHost = !host.isNullOrBlank() && b.host == host
+            if (matchMac || matchHost) {
+                b.copy(
+                    macAddress = b.macAddress?.takeIf { it.isNotBlank() } ?: normMac.takeIf { it.isNotEmpty() },
+                    airDroidEmail = cleanEmail
+                )
+            } else b
+        }
+        _boxes.value = updatedBoxes
+        saveList("boxes", updatedBoxes)
+    }
+
+    private fun loadMacEmailMap(): Map<String, String> {
+        val raw = prefs.getString("mac_airdroid_emails", null) ?: return emptyMap()
+        return runCatching {
+            val type = object : TypeToken<Map<String, String>>() {}.type
+            gson.fromJson<Map<String, String>>(raw, type) ?: emptyMap()
+        }.getOrDefault(emptyMap())
     }
 
     fun normalizeMac(raw: String): String =

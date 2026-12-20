@@ -92,11 +92,36 @@ class AirDroidAutomator(
             AirDroidStepReport("sec_intro", "7. Security & Remote Features (OK)"),
             AirDroidStepReport("remote_row", "8. Chọn dòng Remote Control"),
             AirDroidStepReport("enable_wait", "9. Enable remote control & chờ 10s"),
-            AirDroidStepReport("still_kr", "10. Bấm Still enable & canh KingRoot")
+            AirDroidStepReport("still_kr", "10. Still enable, KingRoot & về Home")
         )
     }
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    @Volatile private var skipWaitRequested = false
+
+    /** Cho phép người dùng bấm "Bỏ qua chờ -> Bước tiếp" khi thấy màn hình trên Box đã sẵn sàng. */
+    fun requestSkipWait() {
+        skipWaitRequested = true
+    }
+
+    private fun consumeSkipWait(): Boolean {
+        if (skipWaitRequested) {
+            skipWaitRequested = false
+            return true
+        }
+        return false
+    }
+
+    private suspend fun interruptibleDelay(totalMs: Long): Boolean {
+        var elapsed = 0L
+        while (elapsed < totalMs) {
+            if (consumeSkipWait()) return true
+            val step = (totalMs - elapsed).coerceAtMost(100L)
+            delay(step)
+            elapsed += step
+        }
+        return consumeSkipWait()
+    }
     private val steps = defaultSteps().toMutableList()
     private var stepListener: ((List<AirDroidStepReport>) -> Unit)? = null
 
@@ -604,6 +629,7 @@ class AirDroidAutomator(
         onStepUpdate: ((List<AirDroidStepReport>) -> Unit)? = null
     ): AirDroidFlowState {
         stepListener = onStepUpdate
+        skipWaitRequested = false
         resetSteps()
 
         if (email.isBlank() || password.isBlank()) {
@@ -649,7 +675,11 @@ class AirDroidAutomator(
         var nodes = emptyList<UiNodeInfo>()
         var loadedInSec = 0
         for (attempt in 1..11) {
-            delay(2000)
+            if (interruptibleDelay(2000)) {
+                logStep(12 + attempt, "Người dùng bấm Bỏ qua chờ — đọc màn hình ngay!", onLog)
+                nodes = dumpUiNodes(12 + attempt, onLog)
+                break
+            }
             loadedInSec = attempt * 2
             val pctWait = 12 + attempt
             onProgress("Bước 2: Chờ giao diện AirDroid ($loadedInSec/22s)…", pctWait / 100f)
@@ -1013,9 +1043,12 @@ class AirDroidAutomator(
                             kingRootTapped++
                         }
                     }
-                    delay(1000)
+                    if (interruptibleDelay(1000)) {
+                        logStep(pInt, "Người dùng xác nhận đã xong -> Bỏ qua đếm ngược ${sec}s, sang bước Still enable ngay!", onLog)
+                        break
+                    }
                 }
-                updateStep("enable_wait", StepStatus.SUCCESS, "Đã bấm Enable & chờ đủ 10s")
+                updateStep("enable_wait", StepStatus.SUCCESS, "Đã bấm Enable & hoàn tất chờ")
 
                 // Xác minh popup Attention -> bấm Still enable
                 updateStep("still_kr", StepStatus.RUNNING, "Đang tìm nút Still enable sau 10s…")
@@ -1115,7 +1148,10 @@ class AirDroidAutomator(
         for (i in 1..8) {
             val pctInt = 93 + (i * 6 / 8)
             onProgress("Bước 10: Canh popup KingRoot ($i/8)…", pctInt / 100f)
-            delay(1600)
+            if (interruptibleDelay(1600)) {
+                logStep(pctInt, "Người dùng bấm Tiếp tục -> Bỏ qua canh KingRoot còn lại, về Home!", onLog)
+                break
+            }
             val watchNodes = dumpUiNodes(pctInt, onLog)
             val kr = findKingRootAllow(watchNodes)
             if (kr != null) {
@@ -1141,8 +1177,16 @@ class AirDroidAutomator(
             krText
         )
 
-        onProgress("Hoàn tất thiết lập AirDroid Remote!", 1f)
-        logStep(100, "HOÀN TẤT: $krText", onLog)
+        // Bấm phím HOME (keyevent 3) để quay về màn hình chính của Box
+        runShell("input keyevent 3")
+        logStep(99, "OK: Đã bấm nút HOME (keyevent 3) quay về màn hình chính.", onLog)
+        updateStep(
+            "still_kr",
+            if (tappedStillEnable || kingRootTapped > 0) StepStatus.SUCCESS else StepStatus.WARNING,
+            "$krText • Đã về Home"
+        )
+        onProgress("Hoàn tất thiết lập AirDroid Remote & đã về Home!", 1f)
+        logStep(100, "HOÀN TẤT: $krText • Đã về màn hình chính.", onLog)
         return AirDroidFlowState.DONE
     }
 }

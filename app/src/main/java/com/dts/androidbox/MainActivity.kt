@@ -86,13 +86,17 @@ import com.dts.androidbox.adb.DirectADBClient
 import com.dts.androidbox.model.*
 import com.dts.androidbox.service.*
 import com.dts.androidbox.ui.theme.DtsTheme
+import com.dts.androidbox.ui.AccountProfileCard
+import com.dts.androidbox.ui.DtsAuthGateScreen
 import com.dts.androidbox.ui.LiveMACScannerDialog
+import com.dts.androidbox.ui.WarehouseSectionCard
 import com.dts.androidbox.ui.theme.LocalDtsPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -290,6 +294,22 @@ private fun DtsAppRoot(
     val adbPrefs = remember { context.getSharedPreferences("dts_adb_session", Context.MODE_PRIVATE) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    val logs = remember { mutableStateListOf<ADBLogEntry>() }
+    val cmdHistory = remember { mutableStateListOf<CommandEntry>() }
+
+    val boxes by boxStore.boxes.collectAsState()
+    val macros by boxStore.macros.collectAsState()
+    val installations by boxStore.installations.collectAsState()
+    val history by boxStore.history.collectAsState()
+    val darkMode by boxStore.darkMode.collectAsState()
+    val displayName by firebaseSync.displayName.collectAsState()
+    val teamCode by firebaseSync.teamCode.collectAsState()
+
+    fun addLog(level: ADBLogLevel, msg: String, cmd: String? = null) {
+        logs.add(0, ADBLogEntry(level = level, message = msg, command = cmd))
+        if (logs.size > 300) logs.removeAt(logs.lastIndex)
+    }
+
     fun tryAutoReconnectAdb() {
         val lastHost = adbPrefs.getString("last_host", null)?.takeIf { it.isNotBlank() } ?: return
         val lastPort = adbPrefs.getInt("last_port", 5555)
@@ -318,22 +338,6 @@ private fun DtsAppRoot(
         }
         lifecycleOwner.lifecycle.addObserver(obs)
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
-    }
-
-    val logs = remember { mutableStateListOf<ADBLogEntry>() }
-    val cmdHistory = remember { mutableStateListOf<CommandEntry>() }
-
-    val boxes by boxStore.boxes.collectAsState()
-    val macros by boxStore.macros.collectAsState()
-    val installations by boxStore.installations.collectAsState()
-    val history by boxStore.history.collectAsState()
-    val darkMode by boxStore.darkMode.collectAsState()
-    val displayName by firebaseSync.displayName.collectAsState()
-    val teamCode by firebaseSync.teamCode.collectAsState()
-
-    fun addLog(level: ADBLogLevel, msg: String, cmd: String? = null) {
-        logs.add(0, ADBLogEntry(level = level, message = msg, command = cmd))
-        if (logs.size > 300) logs.removeAt(logs.lastIndex)
     }
 
     fun showToast(msg: String) {
@@ -2260,10 +2264,17 @@ private fun UtilitiesTab(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        taskLabel?.let { lbl ->
-            item {
-            DtsCard {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Surface(
+                color = palette.card,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         "Cài file APK lên Box (1 hoặc nhiều file)",
                         fontWeight = FontWeight.Bold,
@@ -2285,7 +2296,7 @@ private fun UtilitiesTab(
                         Text(
                             apkStatusText,
                             fontSize = 11.5.sp,
-                            color = if (apkStatusText.contains("✗")) palette.red else palette.green
+                            color = if (apkStatusText.contains("✗")) palette.danger else palette.success
                         )
                     }
                     Button(
@@ -2302,7 +2313,8 @@ private fun UtilitiesTab(
                 }
             }
         }
-        item {
+        taskLabel?.let { lbl ->
+            item {
                 TaskProgressCard(
                     label = lbl,
                     progress = taskProgress,

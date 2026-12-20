@@ -174,6 +174,131 @@ class DirectADBClient(private val context: Context) {
             }
         }
 
+    suspend fun pushFile(
+        remotePath: String,
+        data: ByteArray,
+        timeoutMs: Int = 120000,
+        onProgress: (Float) -> Unit = {}
+    ) = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val s = socket ?: throw IOException("Chưa kết nối ADB.")
+            val oldTimeout = s.soTimeout
+            s.soTimeout = timeoutMs
+            try {
+                val localId = nextLocalId++
+                writeMessage(A_OPEN, localId, 0, "sync:\u0000".toByteArray(Charsets.UTF_8))
+
+                var remoteId = 0
+                while (true) {
+                    val msg = readMessage()
+                    if (msg.command == A_OKAY && msg.arg1 == localId) {
+                        remoteId = msg.arg0
+                        break
+                    } else if (msg.command == A_CLSE && msg.arg1 == localId) {
+                        throw IOException("Box từ chối mở luồng sync ADB.")
+                    }
+                }
+
+                fun sendSyncFrame(bytes: ByteArray) {
+                    var offset = 0
+                    val maxChunk = 3500
+                    while (offset < bytes.size) {
+                        val end = minOf(offset + maxChunk, bytes.size)
+                        val chunk = bytes.copyOfRange(offset, end)
+                        writeMessage(A_WRTE, localId, remoteId, chunk)
+                        while (true) {
+                            val ack = readMessage()
+                            if (ack.command == A_OKAY && ack.arg1 == localId) break
+                            if (ack.command == A_CLSE && (ack.arg1 == localId || ack.arg0 == remoteId)) {
+                                throw IOException("Mất kết nối ADB khi đang gửi file APK.")
+                            }
+                        }
+                        offset = end
+                    }
+                }
+
+                fun syncHeader(tag: String, len: Int): ByteArray {
+                    val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                    buf.put(tag.toByteArray(Charsets.US_ASCII))
+                    buf.putInt(len)
+                    return buf.array()
+                }
+
+                val spec = "$remotePath,0644".toByteArray(Charsets.UTF_8)
+                sendSyncFrame(syncHeader("SEND", spec.size) + spec)
+
+                val total = data.size.coerceAtLeast(1)
+                var sent = 0
+                val fileChunkSize = 32768
+                while (sent < data.size) {
+                    val end = minOf(sent + fileChunkSize, data.size)
+                    val part = data.copyOfRange(sent, end)
+                    sendSyncFrame(syncHeader("DATA", part.size) + part)
+                    sent = end
+                    onProgress((sent.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                }
+
+                val mtimeSec = (System.currentTimeMillis() / 1000L).toInt()
+                sendSyncFrame(syncHeader("DONE", mtimeSec))
+
+                val respBuf = ByteArrayOutputStream()
+                while (respBuf.size() < 8) {
+                    val msg = readMessage()
+                    if (msg.command == A_WRTE && msg.arg1 == localId) {
+                        respBuf.write(msg.data)
+                        writeMessage(A_OKAY, localId, remoteId, ByteArray(0))
+                    } else if (msg.command == A_CLSE && (msg.arg1 == localId || msg.arg0 == remoteId)) {
+                        break
+                    }
+                }
+                val respBytes = respBuf.toByteArray()
+                if (respBytes.size >= 4) {
+                    val statusTag = String(respBytes, 0, 4, Charsets.US_ASCII)
+                    if (statusTag == "FAIL") {
+                        val msgText = if (respBytes.size > 8) {
+                            String(respBytes, 8, respBytes.size - 8, Charsets.UTF_8)
+                        } else "Không rõ nguyên nhân"
+                        throw IOException("Gửi APK thất bại: $msgText")
+                    }
+                }
+
+                runCatching {
+                    writeMessage(A_WRTE, localId, remoteId, syncHeader("QUIT", 0))
+                    writeMessage(A_CLSE, localId, remoteId, ByteArray(0))
+                }
+            } finally {
+                runCatching { s.soTimeout = oldTimeout }
+            }
+        }
+    }
+
+    suspend fun installApk(
+        fileName: String,
+        data: ByteArray,
+        onProgress: (String, Float) -> Unit = { _, _ -> }
+    ): Pair<Boolean, String> {
+        val remotePath = "/data/local/tmp/dts_install.apk"
+        return try {
+            onProgress("Đang đẩy $fileName (${data.size / 1024} KB)…", 0.05f)
+            pushFile(remotePath, data) { p ->
+                onProgress("Đang đẩy $fileName (${(p * 100).toInt()}%)…", 0.05f + p * 0.70f)
+            }
+            onProgress("Đang cài đặt $fileName trên Box…", 0.85f)
+            val out = shell("pm install -r -d $remotePath", timeoutMs = 120000)
+            runCatching { shell("rm -f $remotePath", timeoutMs = 10000) }
+            val trimmed = out.trim()
+            if (trimmed.contains("Success", ignoreCase = true)) {
+                onProgress("Hoàn tất cài $fileName", 1f)
+                true to "Cài thành công: $fileName"
+            } else {
+                false to "Thất bại ($fileName): ${trimmed.ifBlank { "Không có phản hồi" }}"
+            }
+        } catch (e: Exception) {
+            runCatching { shell("rm -f $remotePath", timeoutMs = 8000) }
+            false to "Lỗi cài $fileName: ${e.message ?: "Không rõ"}"
+        }
+    }
+
     private fun writeMessage(command: Int, arg0: Int, arg1: Int, data: ByteArray) {
         val out = output ?: throw IOException("Luồng ghi ADB đã đóng.")
         var checksum = 0

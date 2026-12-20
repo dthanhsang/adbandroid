@@ -34,7 +34,10 @@ enum class InstallationActionType(val label: String) {
     REPLACE_FAULTY("Thay thế box lỗi"),
 
     @SerializedName("Chuyển đổi dịch vụ")
-    SWITCH_SERVICE("Chuyển đổi dịch vụ");
+    SWITCH_SERVICE("Chuyển đổi dịch vụ"),
+
+    @SerializedName("Cài lại")
+    REINSTALL("Cài lại");
 
     companion object {
         fun fromLabel(raw: String?): InstallationActionType =
@@ -101,7 +104,7 @@ data class BoxInstallation(
     fun parsedInitialExpiryDays(): Int? {
         val raw = expiryDays?.trim() ?: return null
         val m = Regex("""(\d+)""").find(raw) ?: return null
-        return m.groupValues[1].toIntOrNull()?.takeIf { it >= 0 }
+        return m.groupValues[1].toIntOrNull()?.takeIf { it in 0..36500 }
     }
 
     /** Mốc hết hạn hiệu lực (ms). Nếu chưa có expiryAt nhưng có expiryDays thì tính từ installedAt. */
@@ -157,6 +160,7 @@ data class BoxInstallation(
                 }
                 InstallationActionType.RETRIEVE -> "thu hồi box dv $svcKey"
                 InstallationActionType.REPLACE_FAULTY -> "thay thế box lỗi dv $svcKey"
+                InstallationActionType.REINSTALL -> "cài lại dv $svcKey"
             }
             parts += actionPrefix
             val macClean = macAddress.replace(":", "").replace("-", "").trim().lowercase()
@@ -270,6 +274,7 @@ enum class NetworkScanMode(val label: String) {
 }
 
 data class ParsedActivationMessage(
+    val actionType: InstallationActionType = InstallationActionType.NEW_INSTALL,
     val service: BoxServiceType? = null,
     val mac: String = "",
     val internationalId: String = "",
@@ -285,9 +290,18 @@ object ActivationMessageParser {
     fun parse(raw: String): ParsedActivationMessage {
         var work = raw.trim()
         val low = work.lowercase()
-        var service: BoxServiceType? = null
 
-        // 1. Ưu tiên lấy dịch vụ trong dấu ngoặc đơn: VD stv(sakura), itv(nhật)
+        // 0. Nhận diện tác vụ (Lắp mới / Cài lại / Thu hồi / Đổi DV / Thay thế)
+        val actionType = when {
+            Regex("""(?i)\b(cài\s*lại|cai\s*lai)\b""").containsMatchIn(low) -> InstallationActionType.REINSTALL
+            Regex("""(?i)\b(thu\s*hồi|thu\s*hoi)\b""").containsMatchIn(low) -> InstallationActionType.RETRIEVE
+            Regex("""(?i)\b(đổi\s*dịch\s*vụ|doi\s*dich\s*vu|chuyển\s*dịch\s*vụ|chuyen\s*dich\s*vu)\b""").containsMatchIn(low) -> InstallationActionType.SWITCH_SERVICE
+            Regex("""(?i)\b(thay\s*thế|thay\s*the|đổi\s*box|doi\s*box)\b""").containsMatchIn(low) -> InstallationActionType.REPLACE_FAULTY
+            else -> InstallationActionType.NEW_INSTALL
+        }
+
+        // 1. Ưu tiên dịch vụ trong dấu ngoặc đơn: VD stv(itv), stv(sakura)
+        var service: BoxServiceType? = null
         val parenMatch = Regex("""\(([^)]+)\)""").find(low)
         if (parenMatch != null) {
             val inner = parenMatch.groupValues[1]
@@ -300,7 +314,7 @@ object ActivationMessageParser {
             }
         }
 
-        // 2. Xác định theo nhãn id <dịch vụ>
+        // 2. Nhãn id <dịch vụ>
         if (service == null) {
             service = when {
                 Regex("""\bid\s*sakura\b""").containsMatchIn(low) -> BoxServiceType.SAKURA
@@ -315,21 +329,30 @@ object ActivationMessageParser {
             service = when {
                 low.contains("sakura") -> BoxServiceType.SAKURA
                 low.contains("newhome") || low.contains("new home") -> BoxServiceType.NEWHOME
-                low.contains("truyền hình nhật") || low.contains("truyen hinh nhat") ||
-                    Regex("""\bitv\b""").containsMatchIn(low) ||
+                Regex("""\bitv\b""").containsMatchIn(low) || low.contains("truyền hình nhật") || low.contains("truyen hinh nhat") ||
                     low.contains("nhật") || low.contains("nhat") || low.contains("japan") -> BoxServiceType.JAPANESE
                 low.contains("quốc tế") || low.contains("quoc te") || low.contains("international") -> BoxServiceType.INTERNATIONAL
                 else -> null
             }
         }
 
-        // Xóa cụm mở đầu "kích hoạt dv ..."
-        work = Regex("""(?i)kích\s+hoạt\s+(?:dv|dịch\s+vụ)\s+(?:truyền\s+hình\s+(?:quốc\s+tế|nhật)|truyen\s+hinh\s+(?:quoc\s+te|nhat)|\S+(?:\s*\([^)]*\))?)""")
-            .replace(work, " ")
-        work = Regex("""(?i)truyền\s+hình\s+(?:quốc\s+tế|nhật)|truyen\s+hinh\s+(?:quoc\s+te|nhat)""")
-            .replace(work, " ")
+        // 4. Tách ghi chú sau dấu chấm ". " (vd: ". Box bị treo nhận điều khiển chậm")
+        var note = ""
+        val dotNoteMatch = Regex("""\.\s+([A-ZÀ-Ỹa-zà-ỹ].+)$""").find(work)
+        if (dotNoteMatch != null) {
+            val cand = dotNoteMatch.groupValues[1].trim()
+            if (!Regex("""(?i)^(mac|id|email|phòng|phong|tầng|tang)\b""").containsMatchIn(cand)) {
+                note = cand
+                work = work.substring(0, dotNoteMatch.range.first).trim()
+            }
+        }
 
-        // MAC
+        // 5. Xóa cụm mở đầu (vd: "kích hoạt stv(itv)", "kích hoạt dv stv(sakura)", "Cài lại Newhome")
+        work = Regex(
+            """(?i)^\s*(?:kích\s+hoạt|kich\s+hoat|lắp\s+mới|lap\s+moi|cài\s+lại|cai\s+lai|thu\s+hồi|thu\s+hoi|đổi\s+dịch\s+vụ|chuyển\s+dịch\s+vụ|thay\s+thế(?:\s+box\s+lỗi)?)(?:\s+(?:dv|dịch\s+vụ|dich\s+vu))?(?:\s+(?:truyền\s+hình\s+(?:quốc\s+tế|nhật)|truyen\s+hinh\s+(?:quoc\s+te|nhat)|stv\s*\([^)]*\)|itv\s*\([^)]*\)|sakura|newhome|itv|stv))?"""
+        ).replace(work, " ")
+
+        // 6. MAC
         var mac = ""
         val macMatch = Regex("""(?i)\bmac\s*[:\-]?\s*([0-9a-f]{2}(?:[:\-][0-9a-f]{2}){5}|[0-9a-f]{12})\b""").find(work)
         if (macMatch != null) {
@@ -338,23 +361,29 @@ object ActivationMessageParser {
             work = work.replace(macMatch.value, " ")
         }
 
-        // ID dịch vụ trước (tránh trùng với id:)
+        // 7. ID dịch vụ trước (id itv / id sakura / id newhome)
         var serviceId = ""
-        val sidMatch = Regex("""(?i)\bid\s*(?:sakura|itv|nhật|nhat|japan|stv|newhome)\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
+        val sidMatch = Regex("""(?i)\bid\s*(?:sakura|itv|nhật|nhat|japan|newhome)\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
         if (sidMatch != null) {
             serviceId = sidMatch.groupValues[1].trim()
             work = work.replace(sidMatch.value, " ")
         }
 
-        // ID quốc tế
+        // 8. ID chung (id: ...)
         var intlId = ""
-        val iidMatch = Regex("""(?i)\bid\s*(?:quốc\s*tế|quoc\s*te|qt)?\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
+        val iidMatch = Regex("""(?i)\bid\s*(?:quốc\s*tế|quoc\s*te|qt|stv)?\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
         if (iidMatch != null) {
             intlId = iidMatch.groupValues[1].trim()
             work = work.replace(iidMatch.value, " ")
         }
 
-        // Email
+        // Quy tắc Newhome: nếu chỉ có 1 ID chung và không nhắc tới STV -> coi là ID Newhome, bỏ trống STV
+        if (service == BoxServiceType.NEWHOME && serviceId.isBlank() && intlId.isNotBlank() && !low.contains("stv")) {
+            serviceId = intlId
+            intlId = ""
+        }
+
+        // 9. Email
         var email = ""
         val emMatch = Regex("""(?i)(?:email\s*[:\-]?\s*)?([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})""").find(work)
         if (emMatch != null) {
@@ -362,16 +391,15 @@ object ActivationMessageParser {
             work = work.replace(emMatch.value, " ")
         }
 
-        // Hạn sử dụng dạng "còn 74 ngày stv"
+        // 10. Hạn sử dụng (hỗ trợ "còn 9 ngày stv, 2 ngày itv" và "còn 314 ngày")
         var expiryDays = ""
-        val note = ""
-        val noteMatch = Regex("""(?i)\b(còn\s+\d+\s*ngày(?:\s+(?!tầng|tang|phòng|phong|số|so|ngõ|ngo|ngách|ngach|đường|duong|phố|pho)[A-Za-z0-9À-ỹ]+){0,2})""").find(work)
-        if (noteMatch != null) {
-            expiryDays = noteMatch.groupValues[1].trim()
-            work = work.replace(noteMatch.value, " ")
+        val expMatch = Regex("""(?i)\b(còn\s+\d+\s*ngày(?:\s+(?:stv|itv|sakura|newhome|quốc\s*tế|nhật))?(?:\s*[,;/]\s*(?:còn\s+)?\d+\s*ngày(?:\s+(?:stv|itv|sakura|newhome|quốc\s*tế|nhật))?)*)""").find(work)
+        if (expMatch != null) {
+            expiryDays = expMatch.groupValues[1].trim(' ', ',', ';', '-')
+            work = work.replace(expMatch.value, " ")
         }
 
-        // Phòng / Tầng
+        // 11. Phòng / Tầng
         var room = ""
         val roomMatch = Regex("""(?i)\b((?:tầng|tang|phòng|phong)\s*[A-Za-z0-9]+|p\.?\s*\d+[A-Za-z]?)""").find(work)
         if (roomMatch != null) {
@@ -379,8 +407,13 @@ object ActivationMessageParser {
             work = work.replace(roomMatch.value, " ")
         }
 
-        val address = work.replace(Regex("""\s+"""), " ").trim(' ', ',', ';', '-')
+        val address = work
+            .replace(Regex("""\s*[-–—,;]+\s*"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', ',', ';', '-', '–', '—', '.')
+
         return ParsedActivationMessage(
+            actionType = actionType,
             service = service,
             mac = mac,
             internationalId = intlId,

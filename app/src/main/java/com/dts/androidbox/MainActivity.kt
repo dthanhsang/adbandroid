@@ -206,17 +206,30 @@ class MainActivity : ComponentActivity() {
             val adbClient = remember { DirectADBClient(context) }
             val scanner = remember { NetworkScanner() }
             val locationService = remember { LocationService(context) }
+            val authStore = remember { DtsAuthStore(context) }
+            val warehouseStore = remember { WarehouseStore(context) }
 
             val darkMode by boxStore.darkMode.collectAsState()
 
             DtsTheme(darkMode = darkMode) {
-                DtsAppRoot(
-                    boxStore = boxStore,
-                    firebaseSync = firebaseSync,
-                    adbClient = adbClient,
-                    scanner = scanner,
-                    locationService = locationService
-                )
+                if (!authStore.isLoggedIn) {
+                    DtsAuthGateScreen(
+                        authStore = authStore,
+                        onAuthenticated = { msg ->
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                } else {
+                    DtsAppRoot(
+                        boxStore = boxStore,
+                        firebaseSync = firebaseSync,
+                        adbClient = adbClient,
+                        scanner = scanner,
+                        locationService = locationService,
+                        authStore = authStore,
+                        warehouseStore = warehouseStore
+                    )
+                }
             }
         }
     }
@@ -229,7 +242,9 @@ private fun DtsAppRoot(
     firebaseSync: FirebaseTeamSync,
     adbClient: DirectADBClient,
     scanner: NetworkScanner,
-    locationService: LocationService
+    locationService: LocationService,
+    authStore: DtsAuthStore,
+    warehouseStore: WarehouseStore
 ) {
     val context = LocalContext.current
     val palette = LocalDtsPalette.current
@@ -675,6 +690,7 @@ private fun DtsAppRoot(
 
                     DtsTab.UTILITIES -> UtilitiesTab(
                         boxStore = boxStore,
+                        adbClient = adbClient,
                         connectedHost = connectedHost,
                         onRunCommandResult = { cmd -> runAdbShell(cmd) },
                         onToast = { showToast(it) }
@@ -682,6 +698,7 @@ private fun DtsAppRoot(
 
                     DtsTab.INSTALL -> InstallTab(
                         boxStore = boxStore,
+                        warehouseStore = warehouseStore,
                         firebaseSync = firebaseSync,
                         locationService = locationService,
                         adbClient = adbClient,
@@ -706,6 +723,8 @@ private fun DtsAppRoot(
                     )
 
                     DtsTab.ABOUT -> AboutTab(
+                        authStore = authStore,
+                        onToast = { showToast(it) },
                         currentVersionName = currentVersionName,
                         isCheckingUpdate = isCheckingUpdate,
                         onCheckUpdateNow = { checkGitHubUpdate(silent = false) },
@@ -2051,6 +2070,7 @@ private data class ScannedLauncherEntry(
 @Composable
 private fun UtilitiesTab(
     boxStore: BoxStore,
+    adbClient: DirectADBClient,
     connectedHost: String?,
     onRunCommandResult: suspend (String) -> Result<String>,
     onToast: (String) -> Unit
@@ -2066,6 +2086,51 @@ private fun UtilitiesTab(
     var isScanningLaunchers by remember { mutableStateOf(false) }
     var disableDefaultsOnSwitch by remember { mutableStateOf(true) }
     var launcherStatusText by remember { mutableStateOf("") }
+    var isInstallingApk by remember { mutableStateOf(false) }
+    var apkStatusText by remember { mutableStateOf("") }
+    var apkProgress by remember { mutableFloatStateOf(0f) }
+
+    val apkPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (connectedHost == null) {
+            onToast("Hãy kết nối ADB trước khi cài APK")
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            isInstallingApk = true
+            apkProgress = 0f
+            var okCount = 0
+            val results = mutableListOf<String>()
+            uris.forEachIndexed { idx, uri ->
+                val name = runCatching {
+                    context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull() ?: "app_${idx + 1}.apk"
+
+                val bytes = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()
+
+                if (bytes == null || bytes.size < 4 || bytes[0] != 0x50.toByte() || bytes[1] != 0x4B.toByte()) {
+                    results.add("✗ $name: Tệp APK không hợp lệ")
+                } else {
+                    val (ok, msg) = adbClient.installApk(name, bytes) { label, pct ->
+                        apkStatusText = "(${idx + 1}/${uris.size}) $label"
+                        apkProgress = pct
+                    }
+                    if (ok) okCount++
+                    results.add((if (ok) "✓ " else "✗ ") + msg)
+                }
+            }
+            apkStatusText = "Hoàn tất $okCount/${uris.size} APK\n" + results.joinToString("\n")
+            apkProgress = 1f
+            isInstallingApk = false
+            onToast("Cài xong $okCount/${uris.size} file APK")
+        }
+    }
 
     var airEmail by remember { mutableStateOf("") }
     var airPassword by remember { mutableStateOf("") }
@@ -2197,6 +2262,47 @@ private fun UtilitiesTab(
     ) {
         taskLabel?.let { lbl ->
             item {
+            DtsCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Cài file APK lên Box (1 hoặc nhiều file)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        "Chọn 1 hoặc nhiều tệp .apk từ điện thoại (Tải xuống, Zalo…). App sẽ đẩy thẳng lên Box qua ADB và chạy pm install -r -d.",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                    if (isInstallingApk) {
+                        LinearProgressIndicator(
+                            progress = { apkProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (apkStatusText.isNotBlank()) {
+                        Text(
+                            apkStatusText,
+                            fontSize = 11.5.sp,
+                            color = if (apkStatusText.contains("✗")) palette.red else palette.green
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            apkPickerLauncher.launch(
+                                arrayOf("application/vnd.android.package-archive", "application/octet-stream", "*/*")
+                            )
+                        },
+                        enabled = connectedHost != null && !isInstallingApk,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isInstallingApk) "Đang cài APK…" else "Chọn file .apk & cài lên Box")
+                    }
+                }
+            }
+        }
+        item {
                 TaskProgressCard(
                     label = lbl,
                     progress = taskProgress,
@@ -2890,6 +2996,7 @@ private fun UtilitiesTab(
 @Composable
 private fun InstallTab(
     boxStore: BoxStore,
+    warehouseStore: WarehouseStore,
     firebaseSync: FirebaseTeamSync,
     locationService: LocationService,
     adbClient: DirectADBClient,
@@ -2924,7 +3031,7 @@ private fun InstallTab(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 val listLabel = if (unseenCount > 0) "Danh sách (${installations.size}) • +$unseenCount" else "Danh sách (${installations.size})"
-                listOf("Lắp mới", listLabel, "Nhóm").forEachIndexed { idx, label ->
+                listOf("Lắp mới", listLabel, "Kho (${warehouseStore.counts().inStock})", "Nhóm").forEachIndexed { idx, label ->
                     val selected = subTab == idx
                     Surface(
                         modifier = Modifier
@@ -2960,6 +3067,7 @@ private fun InstallTab(
             0 -> InstallNewForm(
                 context = context,
                 boxStore = boxStore,
+                warehouseStore = warehouseStore,
                 locationService = locationService,
                 adbClient = adbClient,
                 connectedHost = connectedHost,
@@ -2983,7 +3091,22 @@ private fun InstallTab(
                 onToast = onToast
             )
 
-            2 -> TeamGroupView(
+            2 -> {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    WarehouseSectionCard(
+                        warehouseStore = warehouseStore,
+                        onInstallBox = { pickedMac ->
+                            subTab = 0
+                            onToast("Đã chọn MAC $pickedMac từ kho — dán vào ô MAC khi lắp")
+                        },
+                        onToast = onToast
+                    )
+                }
+            }
+            3 -> TeamGroupView(
                 context = context,
                 boxStore = boxStore,
                 firebaseSync = firebaseSync,
@@ -2999,6 +3122,7 @@ private fun InstallTab(
 private fun InstallNewForm(
     context: Context,
     boxStore: BoxStore,
+    warehouseStore: WarehouseStore,
     locationService: LocationService,
     adbClient: DirectADBClient,
     connectedHost: String?,
@@ -3027,6 +3151,7 @@ private fun InstallNewForm(
 
     var room by remember { mutableStateOf("") }
     var mac by remember { mutableStateOf("") }
+    var selectedActionType by remember { mutableStateOf(InstallationActionType.NEW_INSTALL) }
     var selectedService by remember { mutableStateOf(BoxServiceType.INTERNATIONAL) }
     var email by remember { mutableStateOf("") }
     var internationalId by remember { mutableStateOf("") }
@@ -3155,6 +3280,8 @@ private fun InstallNewForm(
                         if (pasteRawText.isBlank()) pasteRawText = raw
                         val p = ActivationMessageParser.parse(raw)
                         val filled = mutableListOf<String>()
+                        selectedActionType = p.actionType
+                        if (p.actionType == InstallationActionType.REINSTALL) filled += "Cài lại"
                         p.service?.let { selectedService = it; filled += it.shortLabel }
                         if (p.mac.isNotBlank()) { mac = p.mac; filled += "MAC" }
                         if (p.internationalId.isNotBlank()) { internationalId = p.internationalId; filled += "ID STV" }
@@ -3578,7 +3705,7 @@ private fun InstallNewForm(
                 }
                 boxStore.addInstallation(
                     BoxInstallation(
-                        actionType = InstallationActionType.NEW_INSTALL,
+                        actionType = selectedActionType,
                         address = address.trim(),
                         macAddress = normMac,
                         service = selectedService,
@@ -3594,6 +3721,20 @@ private fun InstallNewForm(
                     ),
                     updatedBy = displayName
                 )
+                if (selectedActionType == InstallationActionType.NEW_INSTALL) {
+                    val deducted = warehouseStore.markInstalledIfInWarehouse(
+                        normMac,
+                        listOfNotNull(room.trim().ifBlank { null }, address.trim().ifBlank { null }).joinToString(" - ")
+                    )
+                    if (deducted) {
+                        onToast("Đã lưu ca & tự trừ 1 box khỏi kho!")
+                    }
+                } else if (selectedActionType == InstallationActionType.RETRIEVE) {
+                    if (warehouseStore.recallToStock(normMac)) {
+                        onToast("Đã thu hồi $normMac về lại kho!")
+                    }
+                }
+                selectedActionType = InstallationActionType.NEW_INSTALL
                 room = ""
                 mac = ""
                 email = ""
@@ -4965,6 +5106,8 @@ private fun BackupSummaryTile(
 
 @Composable
 private fun AboutTab(
+    authStore: DtsAuthStore,
+    onToast: (String) -> Unit,
     currentVersionName: String,
     isCheckingUpdate: Boolean,
     onCheckUpdateNow: () -> Unit,
@@ -4978,6 +5121,7 @@ private fun AboutTab(
         modifier = Modifier.fillMaxSize().padding(14.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        AccountProfileCard(authStore = authStore, onToast = onToast)
         // Chỉ giữ icon + phiên bản + 1 nút cập nhật thủ công, ẩn toàn bộ cấu hình repo
         GlassCard {
             Row(

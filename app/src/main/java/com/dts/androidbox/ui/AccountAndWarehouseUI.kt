@@ -140,6 +140,17 @@ fun DtsAuthGateScreen(
     onAuthenticated: (String) -> Unit
 ) {
     val context = LocalContext.current
+    var isSignup by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var confirmPass by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf("") }
+
+    var showForgotDialog by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var isGoogleLoading by remember { mutableStateOf(false) }
     val googleLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -167,17 +178,6 @@ fun DtsAuthGateScreen(
             }
         }
     }
-    var isSignup by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var confirmPass by remember { mutableStateOf("") }
-    var showPass by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf("") }
-
-    var showForgotDialog by remember { mutableStateOf(false) }
-    var isBusy by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
 
     Box(
         modifier = Modifier
@@ -517,6 +517,7 @@ fun WarehouseSectionCard(
     var filterStatus by remember { mutableStateOf<WarehouseStatus?>(null) }
     var search by remember { mutableStateOf("") }
     var showImportDialog by remember { mutableStateOf(false) }
+    var assignMacTarget by remember { mutableStateOf<WarehouseBox?>(null) }
 
     val filtered = warehouseStore.boxes.filter { b ->
         (filterStatus == null || b.status == filterStatus) &&
@@ -614,7 +615,6 @@ fun WarehouseSectionCard(
         }
     }
 
-    var assignMacTarget by remember { mutableStateOf<WarehouseBox?>(null) }
 
     if (showImportDialog) {
         val context = LocalContext.current

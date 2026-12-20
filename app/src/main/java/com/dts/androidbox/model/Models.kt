@@ -83,6 +83,8 @@ data class BoxInstallation(
     val previousService: BoxServiceType? = null,
     val room: String? = null,
     val email: String? = null,
+    val internationalId: String? = null,
+    val serviceId: String? = null,
     val note: String? = null,
     val latitude: Double? = null,
     val longitude: Double? = null,
@@ -91,6 +93,29 @@ data class BoxInstallation(
     val photoUris: List<String>? = null
 ) {
     val hasLocation: Boolean get() = latitude != null && longitude != null
+
+    val activationMessage: String
+        get() {
+            val parts = mutableListOf<String>()
+            val svcKey = when (service) {
+                BoxServiceType.INTERNATIONAL -> "quốc tế"
+                BoxServiceType.JAPANESE -> "nhật"
+                BoxServiceType.SAKURA -> "sakura"
+                BoxServiceType.NEWHOME -> "newhome"
+            }
+            parts += "kích hoạt dv $svcKey"
+            val macClean = macAddress.replace(":", "").replace("-", "").trim().lowercase()
+            if (macClean.isNotEmpty()) parts += "mac: $macClean"
+            internationalId?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "id: $it" }
+            if (service != BoxServiceType.INTERNATIONAL) {
+                serviceId?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "id $svcKey: $it" }
+            }
+            email?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "email: $it" }
+            note?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += it }
+            room?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += it }
+            address.trim().takeIf { it.isNotEmpty() }?.let { parts += it }
+            return parts.joinToString(" ")
+        }
 }
 
 data class InstallationHistoryEntry(
@@ -181,4 +206,126 @@ enum class NetworkScanMode(val label: String) {
     WIFI("Mạng Wi-Fi"),
     CELLULAR_ONLY("Chỉ có 4G/5G (Không quét)"),
     UNKNOWN("Chưa xác định mạng")
+}
+
+data class ParsedActivationMessage(
+    val service: BoxServiceType? = null,
+    val mac: String = "",
+    val internationalId: String = "",
+    val serviceId: String = "",
+    val email: String = "",
+    val note: String = "",
+    val room: String = "",
+    val address: String = ""
+)
+
+object ActivationMessageParser {
+    fun parse(raw: String): ParsedActivationMessage {
+        var work = raw.trim()
+        val low = work.lowercase()
+        var service: BoxServiceType? = null
+
+        // 1. Ưu tiên lấy dịch vụ trong dấu ngoặc đơn: VD stv(sakura), itv(nhật)
+        val parenMatch = Regex("""\(([^)]+)\)""").find(low)
+        if (parenMatch != null) {
+            val inner = parenMatch.groupValues[1]
+            service = when {
+                inner.contains("sakura") -> BoxServiceType.SAKURA
+                inner.contains("newhome") || inner.contains("new home") -> BoxServiceType.NEWHOME
+                inner.contains("itv") || inner.contains("nhật") || inner.contains("nhat") || inner.contains("japan") -> BoxServiceType.JAPANESE
+                inner.contains("quốc tế") || inner.contains("quoc te") || inner.contains("qt") || inner.contains("international") -> BoxServiceType.INTERNATIONAL
+                else -> null
+            }
+        }
+
+        // 2. Xác định theo nhãn id <dịch vụ>
+        if (service == null) {
+            service = when {
+                Regex("""\bid\s*sakura\b""").containsMatchIn(low) -> BoxServiceType.SAKURA
+                Regex("""\bid\s*(?:itv|nhật|nhat|japan)\b""").containsMatchIn(low) -> BoxServiceType.JAPANESE
+                Regex("""\bid\s*newhome\b""").containsMatchIn(low) -> BoxServiceType.NEWHOME
+                else -> null
+            }
+        }
+
+        // 3. Từ khóa dịch vụ (itv = truyền hình nhật)
+        if (service == null) {
+            service = when {
+                low.contains("sakura") -> BoxServiceType.SAKURA
+                low.contains("newhome") || low.contains("new home") -> BoxServiceType.NEWHOME
+                low.contains("truyền hình nhật") || low.contains("truyen hinh nhat") ||
+                    Regex("""\bitv\b""").containsMatchIn(low) ||
+                    low.contains("nhật") || low.contains("nhat") || low.contains("japan") -> BoxServiceType.JAPANESE
+                low.contains("quốc tế") || low.contains("quoc te") || low.contains("international") -> BoxServiceType.INTERNATIONAL
+                else -> null
+            }
+        }
+
+        // Xóa cụm mở đầu "kích hoạt dv ..."
+        work = Regex("""(?i)kích\s+hoạt\s+(?:dv|dịch\s+vụ)\s+(?:truyền\s+hình\s+(?:quốc\s+tế|nhật)|truyen\s+hinh\s+(?:quoc\s+te|nhat)|\S+(?:\s*\([^)]*\))?)""")
+            .replace(work, " ")
+        work = Regex("""(?i)truyền\s+hình\s+(?:quốc\s+tế|nhật)|truyen\s+hinh\s+(?:quoc\s+te|nhat)""")
+            .replace(work, " ")
+
+        // MAC
+        var mac = ""
+        val macMatch = Regex("""(?i)\bmac\s*[:\-]?\s*([0-9a-f]{2}(?:[:\-][0-9a-f]{2}){5}|[0-9a-f]{12})\b""").find(work)
+        if (macMatch != null) {
+            val hex = macMatch.groupValues[1].replace(":", "").replace("-", "").uppercase()
+            mac = hex.chunked(2).joinToString(":")
+            work = work.replace(macMatch.value, " ")
+        }
+
+        // ID dịch vụ trước (tránh trùng với id:)
+        var serviceId = ""
+        val sidMatch = Regex("""(?i)\bid\s*(?:sakura|itv|nhật|nhat|japan|stv|newhome)\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
+        if (sidMatch != null) {
+            serviceId = sidMatch.groupValues[1].trim()
+            work = work.replace(sidMatch.value, " ")
+        }
+
+        // ID quốc tế
+        var intlId = ""
+        val iidMatch = Regex("""(?i)\bid\s*(?:quốc\s*tế|quoc\s*te|qt)?\s*[:\-]?\s*([A-Za-z0-9_\-]+)""").find(work)
+        if (iidMatch != null) {
+            intlId = iidMatch.groupValues[1].trim()
+            work = work.replace(iidMatch.value, " ")
+        }
+
+        // Email
+        var email = ""
+        val emMatch = Regex("""(?i)(?:email\s*[:\-]?\s*)?([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})""").find(work)
+        if (emMatch != null) {
+            email = emMatch.groupValues[1].trim()
+            work = work.replace(emMatch.value, " ")
+        }
+
+        // Ghi chú dạng "còn 74 ngày stv"
+        var note = ""
+        val noteMatch = Regex("""(?i)\b(còn\s+\d+\s*ngày(?:\s+(?!tầng|tang|phòng|phong|số|so|ngõ|ngo|ngách|ngach|đường|duong|phố|pho)[A-Za-z0-9À-ỹ]+){0,2})""").find(work)
+        if (noteMatch != null) {
+            note = noteMatch.groupValues[1].trim()
+            work = work.replace(noteMatch.value, " ")
+        }
+
+        // Phòng / Tầng
+        var room = ""
+        val roomMatch = Regex("""(?i)\b((?:tầng|tang|phòng|phong)\s*[A-Za-z0-9]+|p\.?\s*\d+[A-Za-z]?)""").find(work)
+        if (roomMatch != null) {
+            room = roomMatch.groupValues[1].trim()
+            work = work.replace(roomMatch.value, " ")
+        }
+
+        val address = work.replace(Regex("""\s+"""), " ").trim(' ', ',', ';', '-')
+        return ParsedActivationMessage(
+            service = service,
+            mac = mac,
+            internationalId = intlId,
+            serviceId = serviceId,
+            email = email,
+            note = note,
+            room = room,
+            address = address
+        )
+    }
 }

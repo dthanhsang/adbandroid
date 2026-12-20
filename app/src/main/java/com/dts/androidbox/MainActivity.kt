@@ -229,6 +229,9 @@ private fun DtsAppRoot(
     val scope = rememberCoroutineScope()
 
     var currentTab by remember { mutableStateOf(DtsTab.CONNECT) }
+    var prefillInstallMac by remember { mutableStateOf("") }
+    var prefillInstallEmail by remember { mutableStateOf("") }
+    var prefillInstallTrigger by remember { mutableIntStateOf(0) }
     var connectedHost by remember { mutableStateOf<String?>(null) }
     var deviceBanner by remember { mutableStateOf<String?>(null) }
     var statusToast by remember { mutableStateOf<String?>(null) }
@@ -590,6 +593,31 @@ private fun DtsAppRoot(
                                     globalTaskLabel = null
                                 }
                             }
+                        },
+                        onAssignToInstall = { targetBox ->
+                            scope.launch {
+                                var finalMac = targetBox.macAddress.orEmpty().trim().uppercase(Locale.US)
+                                if (finalMac.isBlank() && connectedHost == targetBox.address) {
+                                    finalMac = runCatching {
+                                        adbClient.shell("cat /sys/class/net/eth0/address 2>/dev/null || cat /sys/class/net/wlan0/address").trim().uppercase(Locale.US)
+                                    }.getOrNull()?.takeIf { it.contains(":") }.orEmpty()
+                                }
+                                val mappedEmail = boxStore.getEmailForMac(finalMac)
+                                    ?: targetBox.airDroidEmail?.takeIf { it.isNotBlank() }
+                                    ?: ""
+                                prefillInstallMac = finalMac
+                                prefillInstallEmail = mappedEmail
+                                prefillInstallTrigger++
+                                currentTab = DtsTab.INSTALL
+                                when {
+                                    finalMac.isNotBlank() && mappedEmail.isNotBlank() ->
+                                        showToast("Đã gán MAC $finalMac & email AirDroid: $mappedEmail")
+                                    finalMac.isNotBlank() ->
+                                        showToast("Đã gán MAC $finalMac (chưa có email AirDroid đã lưu)")
+                                    else ->
+                                        showToast("Chưa đọc được MAC — đã mở màn Lắp mới")
+                                }
+                            }
                         }
                     )
 
@@ -620,6 +648,9 @@ private fun DtsAppRoot(
                         installations = installations,
                         history = history,
                         displayName = displayName,
+                        prefillMac = prefillInstallMac,
+                        prefillEmail = prefillInstallEmail,
+                        prefillTrigger = prefillInstallTrigger,
                         onDataChanged = { syncToCloudIfInTeam() },
                         onToast = { showToast(it) }
                     )
@@ -1103,7 +1134,8 @@ private fun ConnectTab(
     onDisconnect: () -> Unit,
     onDeleteBox: (String) -> Unit,
     onRenameBox: (AndroidBox, String) -> Unit,
-    onMuteYouTube: () -> Unit
+    onMuteYouTube: () -> Unit,
+    onAssignToInstall: (AndroidBox) -> Unit
 ) {
     val palette = LocalDtsPalette.current
     val scope = rememberCoroutineScope()
@@ -1186,6 +1218,26 @@ private fun ConnectTab(
                     Spacer(Modifier.width(6.dp))
                     Text("Tắt tiếng đọc chữ YouTube nhanh", fontSize = 12.sp, color = palette.textPrimary)
                 }
+                if (connectedHost != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Button(
+                        onClick = {
+                            val currentBox = boxes.firstOrNull { it.address == connectedHost }
+                                ?: AndroidBox(
+                                    nickname = "Box ${connectedHost.substringBefore(':')}",
+                                    host = connectedHost.substringBefore(':'),
+                                    port = connectedHost.substringAfter(':', "5555").toIntOrNull() ?: 5555
+                                )
+                            onAssignToInstall(currentBox)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.success)
+                    ) {
+                        Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Gán sang lắp box mới (MAC + Email AirDroid)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         }
 
@@ -1264,6 +1316,22 @@ private fun ConnectTab(
                         Text(box.address, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = palette.textSecondary)
                         if (!box.macAddress.isNullOrBlank()) {
                             Text("MAC: ${box.macAddress}", fontSize = 11.sp, color = palette.accent)
+                        }
+                        val savedAirEmail = box.airDroidEmail?.takeIf { it.isNotBlank() }
+                        if (savedAirEmail != null) {
+                            Text("AirDroid: $savedAirEmail", fontSize = 11.sp, color = palette.success)
+                        }
+                        if (connectedHost == box.address || !box.macAddress.isNullOrBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = { onAssignToInstall(box) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(Icons.Default.AddCircleOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = palette.success)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Gán lắp mới", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = palette.success)
+                            }
                         }
                     }
                     Row {
@@ -2756,12 +2824,18 @@ private fun InstallTab(
     installations: List<BoxInstallation>,
     history: List<InstallationHistoryEntry>,
     displayName: String,
+    prefillMac: String = "",
+    prefillEmail: String = "",
+    prefillTrigger: Int = 0,
     onDataChanged: () -> Unit,
     onToast: (String) -> Unit
 ) {
     val palette = LocalDtsPalette.current
     val context = LocalContext.current
     var subTab by remember { mutableIntStateOf(0) } // 0: Lắp đặt mới | 1: Danh sách | 2: Nhóm
+    LaunchedEffect(prefillTrigger) {
+        if (prefillTrigger > 0) subTab = 0
+    }
     val unseenCount by firebaseSync.unseenRemoteCount.collectAsState()
 
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 6.dp)) {
@@ -2817,6 +2891,9 @@ private fun InstallTab(
                 adbClient = adbClient,
                 connectedHost = connectedHost,
                 displayName = displayName,
+                prefillMac = prefillMac,
+                prefillEmail = prefillEmail,
+                prefillTrigger = prefillTrigger,
                 onSaved = {
                     onDataChanged()
                     onToast("Đã lưu bản lắp đặt mới")
@@ -2853,6 +2930,9 @@ private fun InstallNewForm(
     adbClient: DirectADBClient,
     connectedHost: String?,
     displayName: String,
+    prefillMac: String = "",
+    prefillEmail: String = "",
+    prefillTrigger: Int = 0,
     onSaved: () -> Unit,
     onToast: (String) -> Unit
 ) {
@@ -2876,11 +2956,21 @@ private fun InstallNewForm(
     var mac by remember { mutableStateOf("") }
     var selectedService by remember { mutableStateOf(BoxServiceType.INTERNATIONAL) }
     var email by remember { mutableStateOf("") }
+    var internationalId by remember { mutableStateOf("") }
+    var serviceId by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
+    var pasteRawText by remember { mutableStateOf("") }
     LaunchedEffect(mac) {
         val savedEmail = boxStore.getEmailForMac(mac)
         if (!savedEmail.isNullOrBlank() && email.isBlank()) {
             email = savedEmail
+        }
+    }
+    LaunchedEffect(prefillTrigger) {
+        if (prefillTrigger > 0) {
+            if (prefillMac.isNotBlank()) mac = prefillMac
+            val mapped = prefillEmail.ifBlank { boxStore.getEmailForMac(prefillMac).orEmpty() }
+            if (mapped.isNotBlank()) email = mapped
         }
     }
     var showLiveScanner by remember { mutableStateOf(false) }
@@ -2966,6 +3056,54 @@ private fun InstallNewForm(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Live GPS Card (auto-fetch + mini map preview)
+        GlassCard {
+            Text("Dán nhanh tin kích hoạt (tự lọc & điền)", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.textPrimary)
+            Spacer(Modifier.height(6.dp))
+            OutlinedTextField(
+                value = pasteRawText,
+                onValueChange = { pasteRawText = it },
+                placeholder = { Text("VD: kích hoạt dv stv(sakura) mac: ... id: ... id sakura: ... email: ...") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                        val raw = pasteRawText.trim().ifBlank { clipText.trim() }
+                        if (raw.isBlank()) {
+                            onToast("Chưa có tin nhắn để lọc")
+                            return@Button
+                        }
+                        if (pasteRawText.isBlank()) pasteRawText = raw
+                        val p = ActivationMessageParser.parse(raw)
+                        val filled = mutableListOf<String>()
+                        p.service?.let { selectedService = it; filled += it.shortLabel }
+                        if (p.mac.isNotBlank()) { mac = p.mac; filled += "MAC" }
+                        if (p.internationalId.isNotBlank()) { internationalId = p.internationalId; filled += "ID QT" }
+                        if (p.serviceId.isNotBlank()) { serviceId = p.serviceId; filled += "ID DV" }
+                        if (p.email.isNotBlank()) { email = p.email; filled += "Email" }
+                        if (p.note.isNotBlank()) { note = p.note; filled += "Ghi chú" }
+                        if (p.room.isNotBlank()) { room = p.room; filled += "Phòng" }
+                        if (p.address.isNotBlank()) { address = p.address; filled += "Địa chỉ" }
+                        onToast(if (filled.isNotEmpty()) "Đã tự điền: ${filled.joinToString(", ")}" else "Không nhận diện được thông tin")
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Dán & Tự điền", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                if (pasteRawText.isNotBlank()) {
+                    OutlinedButton(onClick = { pasteRawText = "" }) {
+                        Text("Xoá", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
         GlassCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -3171,6 +3309,27 @@ private fun InstallNewForm(
                         }
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = internationalId,
+                    onValueChange = { internationalId = it.trim() },
+                    label = { Text("ID quốc tế") },
+                    placeholder = { Text("VD: cc1d74ac5062") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (selectedService != BoxServiceType.INTERNATIONAL) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = serviceId,
+                        onValueChange = { serviceId = it.trim() },
+                        label = { Text("ID ${selectedService.label}") },
+                        placeholder = { Text("VD: deee379335894") },
+                        singleLine = true,
+                        supportingText = { Text("Dịch vụ lưu vẫn là ${selectedService.label} (nhập kèm ID quốc tế ở trên)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
         }
 
@@ -3307,6 +3466,8 @@ private fun InstallNewForm(
                         service = selectedService,
                         room = room.trim().ifBlank { null },
                         email = email.trim().ifBlank { null },
+                        internationalId = internationalId.trim().ifBlank { null },
+                        serviceId = if (selectedService == BoxServiceType.INTERNATIONAL) null else serviceId.trim().ifBlank { null },
                         note = note.trim().ifBlank { null },
                         latitude = lat,
                         longitude = lon,
@@ -3317,7 +3478,9 @@ private fun InstallNewForm(
                 room = ""
                 mac = ""
                 email = ""
-                note = ""
+                internationalId = ""
+                serviceId = ""
+                note = "" 
                 photoUris = emptyList()
                 onSaved()
             },
@@ -3380,6 +3543,8 @@ private fun InstallListView(
             item.address.lowercase().contains(q) ||
             item.room.orEmpty().lowercase().contains(q) ||
             item.email.orEmpty().lowercase().contains(q) ||
+            item.internationalId.orEmpty().lowercase().contains(q) ||
+            item.serviceId.orEmpty().lowercase().contains(q) ||
             item.note.orEmpty().lowercase().contains(q)
     }
 
@@ -3480,6 +3645,8 @@ private fun InstallListView(
                                 Spacer(Modifier.height(4.dp))
                                 val meta = listOfNotNull(
                                     item.service.shortLabel,
+                                    item.internationalId?.takeIf { it.isNotBlank() }?.let { "ID: $it" },
+                                    item.serviceId?.takeIf { it.isNotBlank() }?.let { "ID ${item.service.shortLabel}: $it" },
                                     item.room?.let { "Phòng $it" },
                                     item.email
                                 ).joinToString(" • ")
@@ -3487,19 +3654,26 @@ private fun InstallListView(
                             }
                         }
                         val count = item.photoUris?.size ?: 0
-                        if (count > 0 || item.hasLocation) {
-                            Spacer(Modifier.height(6.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                if (count > 0) StatusChip(label = "$count ảnh", color = palette.accent)
-                                if (item.hasLocation) {
-                                    AssistChip(
-                                        onClick = {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=${item.latitude},${item.longitude}")))
-                                        },
-                                        leadingIcon = { Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                                        label = { Text("Chỉ đường", fontSize = 11.sp) }
-                                    )
-                                }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            AssistChip(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Kích hoạt", item.activationMessage))
+                                    onToast("Đã copy tin kích hoạt")
+                                },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text("Copy kích hoạt", fontSize = 11.sp) }
+                            )
+                            if (count > 0) StatusChip(label = "$count ảnh", color = palette.accent)
+                            if (item.hasLocation) {
+                                AssistChip(
+                                    onClick = {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=${item.latitude},${item.longitude}")))
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                    label = { Text("Chỉ đường", fontSize = 11.sp) }
+                                )
                             }
                         }
                     }

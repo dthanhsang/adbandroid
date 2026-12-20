@@ -83,6 +83,8 @@ class BoxStore(context: Context) {
             address = item.address.trim(),
             room = item.room?.trim()?.takeIf { it.isNotEmpty() },
             email = item.email?.trim()?.takeIf { it.isNotEmpty() },
+            internationalId = item.internationalId?.trim()?.takeIf { it.isNotEmpty() },
+            serviceId = item.serviceId?.trim()?.takeIf { it.isNotEmpty() },
             note = item.note?.trim()?.takeIf { it.isNotEmpty() },
             installedAt = System.currentTimeMillis()
         )
@@ -113,6 +115,8 @@ class BoxStore(context: Context) {
             address = item.address.trim(),
             room = item.room?.trim()?.takeIf { it.isNotEmpty() },
             email = item.email?.trim()?.takeIf { it.isNotEmpty() },
+            internationalId = item.internationalId?.trim()?.takeIf { it.isNotEmpty() },
+            serviceId = item.serviceId?.trim()?.takeIf { it.isNotEmpty() },
             note = item.note?.trim()?.takeIf { it.isNotEmpty() },
             installedAt = System.currentTimeMillis()
         )

@@ -481,6 +481,80 @@ class AirDroidAutomator(
         return findByTexts(nodes, "Allow", "Permit", "Authorize", "Grant", "授权", "允许", "Cho phép")
     }
 
+
+    private fun isCompleteActionChooser(nodes: List<UiNodeInfo>): Boolean {
+        val blob = nodes.joinToString(" ") { it.labelLower }
+        val hasTitle = blob.contains("complete action using") ||
+            blob.contains("hoàn tất thao tác") ||
+            (blob.contains("just once") && blob.contains("always"))
+        val hasOptions = blob.contains("battery optimization") ||
+            blob.contains("tối ưu hóa pin") ||
+            blob.contains("settings") ||
+            blob.contains("cài đặt")
+        return hasTitle && hasOptions
+    }
+
+    private fun isBatteryOptScreen(nodes: List<UiNodeInfo>): Boolean {
+        val blob = nodes.joinToString(" ") { it.labelLower }
+        return blob.contains("ignore battery") ||
+            blob.contains("battery optimization") ||
+            blob.contains("let app always run") ||
+            blob.contains("don't optimize") ||
+            blob.contains("unrestricted")
+    }
+
+    private suspend fun handleCompleteActionChooser(
+        initialNodes: List<UiNodeInfo>,
+        pct: Int,
+        onLog: (String) -> Unit
+    ): List<UiNodeInfo> {
+        var nodes = initialNodes
+        logStep(pct, "Phát hiện hộp thoại 'Complete action using' (lần đầu cài app).", onLog)
+
+        // 1. Chọn "Battery optimization" trước, nếu không có thì chọn "Settings"
+        val batteryOpt = findByTexts(nodes, "Battery optimization", "Tối ưu hóa pin")
+        val targetOption = batteryOpt ?: findByTexts(nodes, "Settings", "Cài đặt")
+        if (targetOption != null) {
+            tap(targetOption, pct, "Chooser -> ${targetOption.text.ifBlank { "Battery optimization" }}", onLog)
+            delay(700)
+            nodes = dumpUiNodes(pct, onLog)
+        }
+
+        // 2. Sau khi chọn mục, nút "JUST ONCE" mới sáng -> bấm JUST ONCE (fallback Always)
+        val justOnce = findByTexts(nodes, "JUST ONCE", "Just once", "Chỉ lần này")
+            ?: findByTexts(nodes, "ALWAYS", "Always", "Mọi lúc")
+        if (justOnce != null) {
+            tap(justOnce, pct, "Chooser -> ${justOnce.text.ifBlank { "JUST ONCE" }}", onLog)
+            delay(1300)
+            nodes = dumpUiNodes(pct, onLog)
+        }
+
+        // 3. Nếu vẫn kẹt ở chooser -> gửi BACK để quay về Security & Remote Features
+        if (isCompleteActionChooser(nodes)) {
+            logStep(pct, "Chooser vẫn hiển thị -> gửi phím BACK (4) để thoát hộp thoại.", onLog)
+            runShell("input keyevent 4")
+            delay(1100)
+            nodes = dumpUiNodes(pct, onLog)
+        }
+
+        // 4. Nếu mở vào trang Battery Optimization -> bấm Allow / Don't optimize nếu có, sau đó BACK về AirDroid
+        if (isBatteryOptScreen(nodes) && nodes.none { it.pkg == PACKAGE_NAME && it.labelLower.contains("security & remote") }) {
+            val allowBtn = findByTexts(nodes, "Allow", "Cho phép", "Don't optimize", "Không tối ưu hóa", "OK")
+            if (allowBtn != null) {
+                tap(allowBtn, pct, "Battery optimization -> ${allowBtn.text.ifBlank { "Allow" }}", onLog)
+                delay(1000)
+                nodes = dumpUiNodes(pct, onLog)
+            }
+            if (nodes.none { it.pkg == PACKAGE_NAME }) {
+                logStep(pct, "Đang ở ngoài AirDroid (Battery optimization) -> gửi BACK quay lại.", onLog)
+                runShell("input keyevent 4")
+                delay(1100)
+                nodes = ensureAirDroidInForeground(pct, onLog)
+            }
+        }
+        return nodes
+    }
+
     private fun findSystemPermissionAllow(nodes: List<UiNodeInfo>): UiNodeInfo? {
         if (findUpdateCancelButton(nodes) != null) return null
         if (isEmailVerificationScreen(nodes)) return null
@@ -531,6 +605,12 @@ class AirDroidAutomator(
                 updateCancelled++
                 delay(1200)
                 nodes = ensureAirDroidInForeground(pct, onLog)
+                continue
+            }
+
+            // 1b. Hộp thoại hệ thống "Complete action using" (Settings / Battery optimization)
+            if (isCompleteActionChooser(nodes)) {
+                nodes = handleCompleteActionChooser(nodes, pct, onLog)
                 continue
             }
 
@@ -992,6 +1072,14 @@ class AirDroidAutomator(
             val storageContinue = findStorageContinueButton(nodes)
             if (storageContinue != null) {
                 nodes = clearBlockingPopupsAndStorage(nodes, pct, onLog).first
+                continue
+            }
+
+            // 1b. Hộp thoại "Complete action using" (Battery optimization / Settings -> JUST ONCE)
+            if (isCompleteActionChooser(nodes)) {
+                updateStep("sec_intro", StepStatus.RUNNING, "Đang xử lý hộp thoại Complete action using…")
+                onProgress("Xử lý Complete action using (Battery optimization)…", 0.67f)
+                nodes = handleCompleteActionChooser(nodes, pct, onLog)
                 continue
             }
 
